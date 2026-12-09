@@ -49,3 +49,8 @@ ARLO_UNREACHABLE: tuple[type[Exception], ...] = (
     aiohttp.ClientError,
     TimeoutError,
 )
+
+# unique_id suffixes (after "<device_id>_") of the entities a chime gets.
+# Up to 0.9.4 a chime was set up as a camera; anything else of its in the
+# entity registry is a leftover from then and is removed at setup.
+CHIME_UNIQUE_ID_SUFFIXES = frozenset({"signal", "basestation_connectivity", "siren"})

@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- **Chimes are no longer set up as cameras.** An Arlo Chime 2 (AC2001A,
+  deviceType `chime`) fell into the camera list and got a camera, snapshot
+  button, spotlight, battery and motion/person/vehicle/animal sensors, none
+  of which it has; its startup snapshot request was answered with Arlo error
+  4000 ("Resource not found"). A chime now gets only its siren, signal
+  strength and connectivity, and the leftover entities are removed from the
+  entity registry.
+
 ## 0.9.4 — 2026-12-10
 
 ### Fixed

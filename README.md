@@ -35,6 +35,10 @@ Seven platforms. Per camera, unless noted.
 | Snapshot | `button` | Request a fresh full-frame snapshot |
 | Security mode | `select` | armAway / armHome / standby plus your custom modes from the Arlo app, kept live as you add, rename or delete them. **One per location**, named after the location when you have more than one, and attached to a device in that location |
 
+**Chimes (AC2001A)** are not cameras: each gets only Siren, Signal strength
+and Base station connectivity (its own Wi-Fi link). Camera entities a chime
+got from earlier versions are removed from the entity registry at setup.
+
 Battery and signal work on cameras that report them directly *and* on
 cameras that keep them on a hub — see
 [Base stations and SmartHubs](#base-stations-and-smarthubs).

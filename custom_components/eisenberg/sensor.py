@@ -36,12 +36,14 @@ async def async_setup_entry(
 
 
 def build_sensors(coordinator: EisenbergCoordinator) -> list[SensorEntity]:
-    """Battery and signal per camera; battery per all-in-one sensor (MS1001)."""
+    """Battery and signal per camera; battery per all-in-one sensor (MS1001);
+    signal per chime (mains-powered, so no battery)."""
     entities: list[SensorEntity] = []
     for device in coordinator.cameras:
         entities.append(BatterySensor(coordinator, device))
         entities.append(SignalStrengthSensor(coordinator, device))
     entities.extend(BatterySensor(coordinator, d) for d in coordinator.contact_sensors)
+    entities.extend(SignalStrengthSensor(coordinator, d) for d in coordinator.chimes)
     return entities
 
 
