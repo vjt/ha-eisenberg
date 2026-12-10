@@ -64,6 +64,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Unloading no longer fails on a connection the broker already dropped**,
   and every teardown step runs even if one fails, so the HTTP session is
   always closed.
+- **Media downloads no longer hold up every other event.** On each motion
+  event the clip and the thumbnail were downloaded before the Person,
+  Vehicle and Animal sensors turned on, and the event stream read nothing
+  else meanwhile: another camera's motion, a doorbell press or a mode change
+  waited for the download, up to five minutes when Arlo's storage was slow.
+  The sensors now update at once, and the downloads (snapshots included)
+  run in the background, in order for each camera. `eisenberg_media` still
+  fires once the archive is written.
 
 ## 0.9.3 — 2026-11-20
 
