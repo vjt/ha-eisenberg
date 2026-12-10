@@ -80,6 +80,10 @@ class _FakeSession:
         return self._responses.pop(0)
 
 
+async def _no_logout() -> None:
+    return None
+
+
 def _frame(payload: dict[str, Any]) -> bytes:
     return f"data: {json.dumps(payload)}\n\n".encode()
 
@@ -99,6 +103,7 @@ async def _run(session: _FakeSession, tokens: list[str], until: int) -> list[dic
         headers_factory=lambda: {"Authorization": next(token_iter)},
         http_session=session,  # type: ignore[arg-type]
         on_event=on_event,
+        on_logout=_no_logout,
         backoff=(0.0,),
         read_timeout=5.0,
     )
@@ -160,6 +165,7 @@ class TestSSEEventStream:
             headers_factory=lambda: {},
             http_session=session,  # type: ignore[arg-type]
             on_event=on_event,
+            on_logout=_no_logout,
             backoff=(0.0,),
             read_timeout=5.0,
         )
@@ -174,6 +180,7 @@ class TestSSEEventStream:
             headers_factory=lambda: {},
             http_session=_FakeSession([]),  # type: ignore[arg-type]
             on_event=lambda _p: asyncio.sleep(0),
+            on_logout=_no_logout,
             backoff=(0.0,),
             read_timeout=5.0,
         )
@@ -244,6 +251,7 @@ class TestIdleTimeout:
             headers_factory=lambda: {},
             http_session=session,  # type: ignore[arg-type]
             on_event=on_event,
+            on_logout=_no_logout,
             backoff=(60.0,),  # would blow the test timeout if applied
             read_timeout=5.0,
         )
@@ -261,6 +269,7 @@ class TestIdleTimeout:
             headers_factory=lambda: {},
             http_session=session,  # type: ignore[arg-type]
             on_event=lambda _p: asyncio.sleep(0),
+            on_logout=_no_logout,
             backoff=(60.0,),
             read_timeout=5.0,
         )
@@ -268,3 +277,77 @@ class TestIdleTimeout:
         await asyncio.sleep(0.2)
         await stream.stop()
         assert len(session.requests) == 1  # still waiting out the backoff
+
+
+class TestLogoutHook:
+    """Review I3: after a logout the stream reconnected with the same token.
+
+    A logout follows a login elsewhere that killed the token as well as our
+    own refresh; the owner gets to check, and re-login, before the reconnect.
+    """
+
+    async def test_logout_is_reported_before_the_reconnect(self) -> None:
+        payload = {"resource": "cameras/D", "action": "is", "properties": {}}
+        session = _FakeSession(
+            [
+                _FakeResponse(200, [_frame({"action": "logout"})]),
+                _FakeResponse(200, [_frame(payload)]),
+            ]
+        )
+        order: list[str] = []
+        token = ["DEAD"]
+        done = asyncio.Event()
+
+        async def on_logout() -> None:
+            order.append("logout")
+            token[0] = "FRESH"
+
+        async def on_event(_payload: dict[str, Any]) -> None:
+            order.append("event")
+            done.set()
+
+        stream = SSEEventStream(
+            url="u",
+            headers_factory=lambda: {"Authorization": token[0]},
+            http_session=session,  # type: ignore[arg-type]
+            on_event=on_event,
+            on_logout=on_logout,
+            backoff=(0.0,),
+            read_timeout=5.0,
+        )
+        stream.start()
+        await asyncio.wait_for(done.wait(), timeout=2)
+        await stream.stop()
+        assert order == ["logout", "event"]
+        # The second session ends too and the stream reconnects again; only
+        # the first reconnect matters here.
+        assert [h["Authorization"] for h in session.requests][:2] == ["DEAD", "FRESH"]
+
+    async def test_a_failing_hook_does_not_kill_the_stream(self) -> None:
+        payload = {"resource": "cameras/D", "action": "is", "properties": {}}
+        session = _FakeSession(
+            [
+                _FakeResponse(200, [_frame({"action": "logout"})]),
+                _FakeResponse(200, [_frame(payload)]),
+            ]
+        )
+        done = asyncio.Event()
+
+        async def on_logout() -> None:
+            raise RuntimeError("hook bug")
+
+        async def on_event(_payload: dict[str, Any]) -> None:
+            done.set()
+
+        stream = SSEEventStream(
+            url="u",
+            headers_factory=lambda: {},
+            http_session=session,  # type: ignore[arg-type]
+            on_event=on_event,
+            on_logout=on_logout,
+            backoff=(0.0,),
+            read_timeout=5.0,
+        )
+        stream.start()
+        await asyncio.wait_for(done.wait(), timeout=2)
+        await stream.stop()

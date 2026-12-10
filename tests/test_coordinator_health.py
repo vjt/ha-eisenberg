@@ -32,6 +32,7 @@ has expired must reach the user as a reauth flow, not be retried forever.
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -46,7 +47,7 @@ from eisenberg import (
     MfaRequired,
     RateLimitedError,
 )
-from eisenberg.exceptions import TransientAPIError
+from eisenberg.exceptions import MQTTAuthError, TransientAPIError
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
@@ -117,6 +118,8 @@ def _coordinator(client: _FakeClient) -> Any:
     coord._http_session = object()  # type: ignore[assignment]
     coord._mqtt_lock = asyncio.Lock()
     coord._reconnect_task = None
+    coord._auth_is_dead = False
+    coord._login_task = None
     coord._sse = None
     coord._sse_resources = {}
     coord._last_base_bringup = 0.0
@@ -403,3 +406,69 @@ class TestMqttPushesDoNotStarveTheHealthCheck:
         )
         assert "listeners-notified" in events
         assert "timer-reset" not in events
+
+
+class TestBrokerRefusingTheToken:
+    """Review I3: CONNACK 4/5 is Arlo rejecting the token, like a 2015.
+
+    Every one of the five backoff attempts used to present the same dead
+    token and give up; nothing re-logged in until the token aged out.
+    """
+
+    @staticmethod
+    def _broker(accepts: str, tokens_seen: list[str]) -> type:
+        class _Stream:
+            def __init__(self, **kwargs: Any) -> None:
+                self.token = kwargs["token"]
+                self.subscribe_outcome = None
+
+            def on(self, *args: Any) -> None:
+                pass
+
+            def on_disconnect(self, *args: Any) -> None:
+                pass
+
+            async def connect(self) -> None:
+                tokens_seen.append(self.token)
+                if self.token != accepts:
+                    raise MQTTAuthError(5)
+
+        return _Stream
+
+    async def test_relogs_in_and_connects_with_the_new_token(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = _FakeClient()
+        coord = _coordinator(client)
+        tokens_seen: list[str] = []
+        import custom_components.eisenberg.coordinator as module
+
+        monkeypatch.setattr(module, "MQTTEventStream", self._broker("fresh", tokens_seen))
+
+        async def _login() -> None:
+            client.login_calls += 1
+            client.token = "fresh"
+
+        client.login = _login  # type: ignore[method-assign]
+
+        assert await coord._ensure_mqtt() is True
+        assert tokens_seen == ["a-token", "fresh"]
+        assert client.login_calls == 1
+        assert coord._mqtt is not None
+
+    async def test_a_session_that_cannot_be_recovered_asks_the_user(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = _FakeClient(refresh_error=MfaRequired(factors=[]))
+        coord = _coordinator(client)
+        reauths: list[int] = []
+        coord.entry = SimpleNamespace(async_start_reauth=lambda hass: reauths.append(1))
+        tokens_seen: list[str] = []
+        import custom_components.eisenberg.coordinator as module
+
+        monkeypatch.setattr(module, "MQTTEventStream", self._broker("fresh", tokens_seen))
+
+        assert await coord._ensure_mqtt() is False
+        assert tokens_seen == ["a-token"], "no second connect with the dead token"
+        assert reauths == [1]
+        assert coord._mqtt is None

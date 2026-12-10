@@ -8,7 +8,9 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import aiohttp
+import pytest
 
+from eisenberg.exceptions import MQTTAuthError
 from eisenberg.mqtt import MQTTEventStream, TopicRouter, build_subscribe_topics
 from eisenberg.mqtt_codec import _encode_remaining_length
 
@@ -214,3 +216,21 @@ class TestSubscribeOutcome:
         assert base is not None and base.granted is True
         assert user is not None and user.granted is False
         assert user.code == 0x80
+
+
+class TestConnackRefusal:
+    """Review I3: a refused token was just "MQTT connect failed", so every
+    backoff attempt presented the same dead token again."""
+
+    @pytest.mark.parametrize("rc", [4, 5])
+    async def test_refused_credentials_are_typed(self, rc: int) -> None:
+        stream = await _stream_with_frames([bytes([0x20, 0x02, 0x00, rc])], [])
+        with pytest.raises(MQTTAuthError) as caught:
+            await stream.connect()
+        assert caught.value.return_code == rc
+
+    async def test_other_refusals_are_not_about_the_token(self) -> None:
+        stream = await _stream_with_frames([bytes([0x20, 0x02, 0x00, 3])], [])
+        with pytest.raises(ConnectionError) as caught:
+            await stream.connect()
+        assert not isinstance(caught.value, MQTTAuthError)

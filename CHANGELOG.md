@@ -32,6 +32,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   user had to start over and get a new push or code. The step now shows
   "Cannot connect to Arlo servers" and can be submitted again. A dialog
   closed halfway through also no longer leaves its connection open.
+- **A session killed by Arlo is replaced at once, not up to 90 minutes
+  later.** When Arlo invalidates the session (typically after a login
+  elsewhere), the one-minute base-station renewal, the device refresh, the
+  MQTT reconnect and the SSE supplement kept presenting the dead token, and
+  only an entity command or the token's age led to a new login.
+  Meanwhile every base station showed as disconnected and its registration
+  lapsed. All of them now log in again once, the same way entity commands
+  do, and the renewal pauses while the user is asked to re-authenticate.
+- **Concurrent requests share one re-login.** Opening several cameras right
+  after a session was killed started one full login per camera, the burst
+  of logins that can get an account rate-limited.
 
 ## 0.9.3 — 2026-11-20
 

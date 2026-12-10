@@ -28,6 +28,8 @@ _LOGGER = logging.getLogger(__name__)
 
 # Handler type: async callback(payload_dict)
 SSEHandler = Callable[[dict[str, Any]], Awaitable[None]]
+# Called when Arlo logs the stream out, before it reconnects.
+SSELogoutHandler = Callable[[], Awaitable[None]]
 
 
 class SSEParser:
@@ -63,7 +65,9 @@ class SSEEventStream:
     """Reconnecting consumer of Arlo's SSE endpoint.
 
     Usage:
-        stream = SSEEventStream(url, headers_factory, session, on_event, backoff, 300.0)
+        stream = SSEEventStream(
+            url, headers_factory, session, on_event, on_logout, backoff, 300.0
+        )
         stream.start()
         # ... payloads arrive at on_event until
         await stream.stop()
@@ -75,6 +79,7 @@ class SSEEventStream:
         headers_factory: Callable[[], dict[str, str]],
         http_session: aiohttp.ClientSession,
         on_event: SSEHandler,
+        on_logout: SSELogoutHandler,
         backoff: tuple[float, ...],
         read_timeout: float,
     ) -> None:
@@ -84,12 +89,15 @@ class SSEEventStream:
         self._headers_factory = headers_factory
         self._session = http_session
         self._on_event = on_event
+        self._on_logout = on_logout
         self._backoff = backoff
         self._read_timeout = read_timeout
         self._task: asyncio.Task[None] | None = None
         # True while reconnecting after a healthy session ended; those
         # reconnects happen every few minutes and are logged quietly.
         self._routine_reconnect = False
+        # Set by the session Arlo ended with a logout frame.
+        self._logged_out = False
 
     def start(self) -> None:
         """Start the background read/reconnect loop."""
@@ -115,6 +123,15 @@ class SSEEventStream:
                 _LOGGER.warning("SSE event stream failed: %s", err)
                 delivered = False
             self._routine_reconnect = delivered
+            if self._logged_out:
+                self._logged_out = False
+                # A logout is our own token refresh, or a login elsewhere that
+                # killed the token. The owner finds out which before the
+                # reconnect presents that token again.
+                try:
+                    await self._on_logout()
+                except Exception:
+                    _LOGGER.exception("Error in SSE logout handler")
             if delivered:
                 # A healthy session that ended (idle timeout, logout, server
                 # close): reconnect at once. Any pause here is a window in
@@ -177,6 +194,7 @@ class SSEEventStream:
                         # Arlo ended this session (a token refresh or a login
                         # elsewhere). Reconnect with whatever token is current.
                         _LOGGER.info("SSE event stream logged out by Arlo; reconnecting")
+                        self._logged_out = True
                         return True
                     try:
                         await self._on_event(frame)
