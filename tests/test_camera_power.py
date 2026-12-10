@@ -44,7 +44,7 @@ class TestBuildSwitches:
     def test_power_switch_only_for_cameras_reporting_privacy(self) -> None:
         with_privacy = _device("CAM-A", {"privacyActive": False})
         without = _device("CAM-B", {"batteryLevel": 50})
-        coord = SimpleNamespace(cameras=[with_privacy, without], device_states={})
+        coord = SimpleNamespace(cameras=[with_privacy, without], chimes=[], device_states={})
         powers = [s for s in build_switches(coord) if isinstance(s, CameraPowerSwitch)]  # type: ignore[arg-type]
         assert [s._device.device_id for s in powers] == ["CAM-A"]
 
@@ -53,7 +53,7 @@ class TestBuildSwitches:
         # cameras; their state only arrives over MQTT (#39).
         empty = _device("CAM-E", {})
         absent = _device("CAM-N", None)
-        coord = SimpleNamespace(cameras=[empty, absent], device_states={})
+        coord = SimpleNamespace(cameras=[empty, absent], chimes=[], device_states={})
         powers = [s for s in build_switches(coord) if isinstance(s, CameraPowerSwitch)]  # type: ignore[arg-type]
         assert [s._device.device_id for s in powers] == ["CAM-E", "CAM-N"]
 

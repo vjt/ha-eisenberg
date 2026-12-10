@@ -241,13 +241,28 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         and each carries an MQTT subscription) but must never become cameras:
         a base has no stream/snapshot, so its camera entity fails every
         startStream (issue #24, DirkWeber1972's VMB4000). All-in-one sensors
-        are not cameras either; they live in `contact_sensors`."""
-        return [d for d in self._devices if not d.is_base_station and not d.is_sensor]
+        are not cameras either; they live in `contact_sensors`, and nor are
+        chimes, which live in `chimes`."""
+        return [
+            d
+            for d in self._devices
+            if not d.is_base_station and not d.is_sensor and not d.is_chime
+        ]
 
     @property
     def contact_sensors(self) -> list[DeviceInfo]:
         """All-in-one sensors (MS1001): a contact sensor and a battery each."""
         return [d for d in self._devices if d.is_sensor]
+
+    @property
+    def chimes(self) -> list[DeviceInfo]:
+        """Chimes (AC2001A): a siren, signal strength and connectivity each.
+
+        A chime has no stream, no motion or AI detection, no spotlight and
+        no battery. As a camera it got all of those, none of which ever
+        worked, and its startup snapshot request earned an Arlo error 4000
+        ("Resource not found")."""
+        return [d for d in self._devices if d.is_chime]
 
     @property
     def doorbells(self) -> list[DeviceInfo]:

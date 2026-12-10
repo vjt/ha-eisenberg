@@ -48,7 +48,8 @@ def build_binary_sensors(
     coordinator: EisenbergCoordinator, entry: ConfigEntry
 ) -> list[BinarySensorEntity]:
     """Motion, AI detection and connectivity per camera; a button press
-    sensor per video doorbell; a contact sensor per all-in-one sensor (MS1001)."""
+    sensor per video doorbell; a contact sensor per all-in-one sensor (MS1001);
+    connectivity only per chime."""
     entities: list[BinarySensorEntity] = []
     for device in coordinator.cameras:
         entities.append(MotionSensor(coordinator, device))
@@ -58,6 +59,7 @@ def build_binary_sensors(
         entities.append(BasestationConnectivity(coordinator, device))
     entities.extend(DoorbellPressSensor(coordinator, d) for d in coordinator.doorbells)
     entities.extend(ContactSensor(coordinator, d) for d in coordinator.contact_sensors)
+    entities.extend(BasestationConnectivity(coordinator, d) for d in coordinator.chimes)
     return entities
 
 
@@ -275,9 +277,18 @@ class BasestationConnectivity(CoordinatorEntity[EisenbergCoordinator], BinarySen
         super().__init__(coordinator)
         self._device = device
         self._attr_unique_id = f"{device.device_id}_basestation_connectivity"
-        self._attr_device_info = {
-            "identifiers": {("eisenberg", device.device_id)},
-        }
+        if device.is_chime:
+            # No camera entity exists for a chime, so this one registers it.
+            self._attr_device_info = {
+                "identifiers": {("eisenberg", device.device_id)},
+                "name": device.device_name,
+                "manufacturer": "Arlo",
+                "model": device.model_id,
+            }
+        else:
+            self._attr_device_info = {
+                "identifiers": {("eisenberg", device.device_id)},
+            }
 
     @callback
     def _handle_coordinator_update(self) -> None:

@@ -32,8 +32,10 @@ def build_switches(coordinator: EisenbergCoordinator) -> list[SwitchEntity]:
     """A siren per camera, plus an on/off switch for each camera that reports
     Arlo's privacy mode, or reports no properties at all: VMB4000 accounts
     return empty REST properties for base-stationed cameras, whose state only
-    arrives over MQTT (#39)."""
+    arrives over MQTT (#39). A chime gets a siren too: it lists one among its
+    resources, like the cameras do."""
     switches: list[SwitchEntity] = [SirenSwitch(coordinator, d) for d in coordinator.cameras]
+    switches.extend(SirenSwitch(coordinator, d) for d in coordinator.chimes)
     switches.extend(
         CameraPowerSwitch(coordinator, d)
         for d in coordinator.cameras

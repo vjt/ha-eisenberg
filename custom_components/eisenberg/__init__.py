@@ -6,7 +6,9 @@ import logging
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 
+from .const import CHIME_UNIQUE_ID_SUFFIXES
 from .const import DOMAIN as DOMAIN
 from .coordinator import EisenbergCoordinator
 
@@ -54,6 +56,26 @@ class _ArloStreamRetryFilter(logging.Filter):
 _STREAM_LOGGER_FILTER = _ArloStreamRetryFilter()
 
 
+def remove_stale_chime_entities(
+    registry: er.EntityRegistry, entry_id: str, chime_ids: list[str]
+) -> None:
+    """Drop this entry's leftover camera entities of chimes.
+
+    Up to 0.9.4 a chime was set up as a camera, with a stream, snapshot,
+    spotlight, battery and motion/AI sensors, none of which it has. Those
+    registry entries would otherwise linger as "not provided" forever.
+    """
+    kept = {
+        f"{chime_id}_{suffix}" for chime_id in chime_ids for suffix in CHIME_UNIQUE_ID_SUFFIXES
+    }
+    for entity in er.async_entries_for_config_entry(registry, entry_id):
+        owner = next((c for c in chime_ids if entity.unique_id.startswith(f"{c}_")), None)
+        if owner is None or entity.unique_id in kept:
+            continue
+        registry.async_remove(entity.entity_id)
+        _LOGGER.info("Removed %s: a chime has no such entity", entity.entity_id)
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: EisenbergConfigEntry) -> bool:
     """Set up Eisenberg from a config entry."""
     # Attach the filter to the root logger's handlers — HA's stream
@@ -69,6 +91,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: EisenbergConfigEntry) ->
     await coordinator.async_config_entry_first_refresh()
 
     entry.runtime_data = coordinator
+
+    remove_stale_chime_entities(
+        er.async_get(hass), entry.entry_id, [d.device_id for d in coordinator.chimes]
+    )
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
