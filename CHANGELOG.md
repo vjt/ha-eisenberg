@@ -15,6 +15,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the three standard modes only. It failed to parse, so the Person, Vehicle
   and Animal sensors never fired, no clip or thumbnail was archived and no
   `eisenberg_media` event was sent for as long as the custom mode ran.
+- **Setup gave up for good when Arlo could not be reached at boot.** A
+  network error (DNS not up yet, a dropped connection, a timeout) during the
+  login, or any failure of the device discovery, left the integration in
+  "Failed to set up" until it was reloaded by hand. Home Assistant now
+  retries the setup on its own.
+- **A server error or a rate limit during the token refresh no longer asks
+  for re-authentication.** Only Arlo's answer for rejected credentials (401)
+  counts as a verdict on them now; any other login error, and a rate limit,
+  is retried at the next health check. Asking for a reauth also stopped the
+  health check until the user acted, and with it the token refresh, the MQTT
+  reconnect and the base-station renewal.
+- **Re-authentication and setup dialogs survive a passing network error.**
+  Past the first step, a network error or Arlo's block page ended the dialog
+  with "Unknown error occurred", and in the middle of the verification the
+  user had to start over and get a new push or code. The step now shows
+  "Cannot connect to Arlo servers" and can be submitted again. A dialog
+  closed halfway through also no longer leaves its connection open.
 
 ## 0.9.3 — 2026-11-20
 

@@ -29,6 +29,7 @@ from eisenberg import (
 )
 
 from .const import (
+    ARLO_UNREACHABLE,
     CONF_DETECTION_TIMEOUT,
     CONF_DEVICE_ID,
     CONF_FFMPEG_STREAM,
@@ -135,6 +136,33 @@ class EisenbergConfigFlow(ConfigFlow, domain=DOMAIN):
             await self._client.__aexit__(None, None, None)
             self._client = None
 
+    @callback
+    def async_remove(self) -> None:
+        """Close the client's session when the flow goes away unfinished.
+
+        A user who closes the dialog mid-MFA leaves the flow holding an open
+        ClientSession; every finished path has closed it already.
+        """
+        if self._client is not None:
+            self.hass.async_create_task(self._cleanup_client())
+
+    def _factor_form(self, step_id: str, errors: dict[str, str]) -> ConfigFlowResult:
+        """The MFA factor picker, shared by setup and reauth."""
+        options = {f.factor_id: _factor_label(f) for f in self._factors}
+        default = next(
+            (f.factor_id for f in self._factors if f.factor_role == "PRIMARY"),
+            self._factors[0].factor_id if self._factors else "",
+        )
+        return self.async_show_form(
+            step_id=step_id,
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_FACTOR_ID, default=default): vol.In(options),
+                }
+            ),
+            errors=errors,
+        )
+
     def _new_client(self) -> None:
         """Build a fresh client + cookie jar for an auth attempt."""
         self._cookie_jar = CookieJar(unsafe=True)
@@ -208,20 +236,7 @@ class EisenbergConfigFlow(ConfigFlow, domain=DOMAIN):
             else:
                 return await self._fire_mfa()
 
-        options = {f.factor_id: _factor_label(f) for f in self._factors}
-        default = next(
-            (f.factor_id for f in self._factors if f.factor_role == "PRIMARY"),
-            self._factors[0].factor_id if self._factors else "",
-        )
-        return self.async_show_form(
-            step_id="pick_factor",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(CONF_FACTOR_ID, default=default): vol.In(options),
-                }
-            ),
-            errors=errors,
-        )
+        return self._factor_form("pick_factor", errors)
 
     async def _fire_mfa(self) -> ConfigFlowResult:
         """Send the chosen MFA factor and route to the right wait step."""
@@ -235,6 +250,11 @@ class EisenbergConfigFlow(ConfigFlow, domain=DOMAIN):
         except AuthenticationError:
             await self._cleanup_client()
             return self.async_abort(reason="push_timeout")
+        except ARLO_UNREACHABLE as err:
+            # Nothing was sent; the login behind it still stands, so let the
+            # user fire it again instead of starting over.
+            _LOGGER.warning("Could not send the MFA challenge: %r", err)
+            return self._factor_form("pick_factor", {"base": "cannot_connect"})
 
         if self._selected_factor.factor_type == FactorType.PUSH:
             return await self.async_step_push_approval()
@@ -262,11 +282,15 @@ class EisenbergConfigFlow(ConfigFlow, domain=DOMAIN):
                     _LOGGER.warning("finishAuth failed: %s", err)
                     await self._cleanup_client()
                     return self.async_abort(reason="push_timeout")
-
-                if approved:
-                    await self._cleanup_client()
-                    return await self.async_step_media_storage()
-                errors["base"] = "push_pending"
+                except ARLO_UNREACHABLE as err:
+                    # The challenge is still pending: Submit asks again.
+                    _LOGGER.warning("finishAuth did not reach Arlo: %r", err)
+                    errors["base"] = "cannot_connect"
+                else:
+                    if approved:
+                        await self._cleanup_client()
+                        return await self.async_step_media_storage()
+                    errors["base"] = "push_pending"
 
         return self.async_show_form(
             step_id="push_approval",
@@ -292,6 +316,10 @@ class EisenbergConfigFlow(ConfigFlow, domain=DOMAIN):
                     return self.async_abort(reason="rate_limited")
                 except AuthenticationError:
                     errors["base"] = "invalid_otp"
+                except ARLO_UNREACHABLE as err:
+                    # The code is still valid: Submit tries it again.
+                    _LOGGER.warning("finishAuth did not reach Arlo: %r", err)
+                    errors["base"] = "cannot_connect"
                 else:
                     if approved:
                         await self._cleanup_client()
@@ -378,6 +406,7 @@ class EisenbergConfigFlow(ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Confirm: trigger reauth using stored credentials? No fields."""
+        errors: dict[str, str] = {}
         if user_input is not None:
             self._new_client()
             assert self._client is not None
@@ -398,6 +427,11 @@ class EisenbergConfigFlow(ConfigFlow, domain=DOMAIN):
                 # Stored password rejected — ask user for new one
                 await self._cleanup_client()
                 return await self.async_step_reauth_password()
+            except ARLO_UNREACHABLE as err:
+                # No verdict on the stored password: let the user try again.
+                _LOGGER.warning("Reauth login did not reach Arlo: %r", err)
+                errors["base"] = "cannot_connect"
+                await self._cleanup_client()
             else:
                 # No factor was asked for. Either the trust cookie is still
                 # good, or Arlo has MFA disabled service-side and the issued
@@ -409,6 +443,7 @@ class EisenbergConfigFlow(ConfigFlow, domain=DOMAIN):
             step_id="reauth_confirm",
             data_schema=vol.Schema({}),
             description_placeholders={"username": self._username},
+            errors=errors,
         )
 
     async def async_step_reauth_password(
@@ -436,6 +471,10 @@ class EisenbergConfigFlow(ConfigFlow, domain=DOMAIN):
                 return self.async_abort(reason="rate_limited")
             except AuthenticationError:
                 errors["base"] = "invalid_auth"
+                await self._cleanup_client()
+            except ARLO_UNREACHABLE as err:
+                _LOGGER.warning("Reauth login did not reach Arlo: %r", err)
+                errors["base"] = "cannot_connect"
                 await self._cleanup_client()
             else:
                 await self._cleanup_client()
@@ -465,20 +504,7 @@ class EisenbergConfigFlow(ConfigFlow, domain=DOMAIN):
             else:
                 return await self._fire_mfa_reauth()
 
-        options = {f.factor_id: _factor_label(f) for f in self._factors}
-        default = next(
-            (f.factor_id for f in self._factors if f.factor_role == "PRIMARY"),
-            self._factors[0].factor_id if self._factors else "",
-        )
-        return self.async_show_form(
-            step_id="reauth_pick_factor",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(CONF_FACTOR_ID, default=default): vol.In(options),
-                }
-            ),
-            errors=errors,
-        )
+        return self._factor_form("reauth_pick_factor", errors)
 
     async def _fire_mfa_reauth(self) -> ConfigFlowResult:
         """Send the chosen MFA factor for reauth, then route to push/otp."""
@@ -492,6 +518,9 @@ class EisenbergConfigFlow(ConfigFlow, domain=DOMAIN):
         except AuthenticationError:
             await self._cleanup_client()
             return self.async_abort(reason="push_timeout")
+        except ARLO_UNREACHABLE as err:
+            _LOGGER.warning("Could not send the MFA challenge: %r", err)
+            return self._factor_form("reauth_pick_factor", {"base": "cannot_connect"})
 
         if self._selected_factor.factor_type == FactorType.PUSH:
             return await self.async_step_reauth_push()
@@ -516,11 +545,14 @@ class EisenbergConfigFlow(ConfigFlow, domain=DOMAIN):
                     _LOGGER.warning("Reauth finishAuth failed: %s", err)
                     await self._cleanup_client()
                     return self.async_abort(reason="push_timeout")
-
-                if approved:
-                    await self._cleanup_client()
-                    return self._finalize_reauth()
-                errors["base"] = "push_pending"
+                except ARLO_UNREACHABLE as err:
+                    _LOGGER.warning("Reauth finishAuth did not reach Arlo: %r", err)
+                    errors["base"] = "cannot_connect"
+                else:
+                    if approved:
+                        await self._cleanup_client()
+                        return self._finalize_reauth()
+                    errors["base"] = "push_pending"
 
         return self.async_show_form(
             step_id="reauth_push",
@@ -546,6 +578,9 @@ class EisenbergConfigFlow(ConfigFlow, domain=DOMAIN):
                     return self.async_abort(reason="rate_limited")
                 except AuthenticationError:
                     errors["base"] = "invalid_otp"
+                except ARLO_UNREACHABLE as err:
+                    _LOGGER.warning("Reauth finishAuth did not reach Arlo: %r", err)
+                    errors["base"] = "cannot_connect"
                 else:
                     if approved:
                         await self._cleanup_client()

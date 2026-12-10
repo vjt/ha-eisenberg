@@ -25,6 +25,7 @@ from aiohttp import ClientResponse, ClientSession, ContentTypeError, CookieJar
 from .exceptions import (
     APIError,
     AuthenticationError,
+    AuthServiceError,
     MfaRequired,
     RateLimitedError,
     SessionExpiredError,
@@ -52,6 +53,11 @@ EVENT_STREAM_URL = f"{MYAPI_BASE}/hmsweb/client/subscribe"
 # Arlo error codes that mean "your token is bad — log in again". Other codes
 # are operational (rate-limit, mode-conflict, etc.) and not auth-related.
 _INVALID_TOKEN_CODES: frozenset[str] = frozenset({"2015"})
+
+# The /api/auth meta code for rejected credentials. pyaarlo treats it as the
+# only final answer and retries every other one; any other non-200 code says
+# nothing about the password (AuthServiceError).
+_CREDENTIALS_REJECTED = 401
 
 
 # How much of a non-JSON body to quote back. Enough to recognise a WAF block
@@ -333,6 +339,8 @@ class EisenbergClient:
         calls start_mfa(factor) to fire it.
 
         Raises AuthenticationError on bad credentials.
+        Raises AuthServiceError when /api/auth answers with an error that is
+        no verdict on the credentials.
         Raises RateLimitedError if Arlo is rate-limiting requests.
         """
         password_b64 = base64.b64encode(self._password.encode()).decode()
@@ -355,8 +363,13 @@ class EisenbergClient:
             raise RateLimitedError(
                 "Arlo is rate-limiting requests. Wait a few hours and try again."
             )
+        if meta["code"] == _CREDENTIALS_REJECTED:
+            raise AuthenticationError(f"Auth failed: {meta.get('error', 'unknown')}")
         if meta["code"] != 200:
-            raise AuthenticationError(f"Auth failed: {body['meta'].get('error', 'unknown')}")
+            raise AuthServiceError(
+                f"Auth failed: {meta['code']} {meta.get('error')} "
+                f"{meta.get('message', '')}".rstrip()
+            )
 
         auth = AuthData.model_validate(body["data"])
         token = auth.token

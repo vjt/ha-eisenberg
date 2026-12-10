@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from aiohttp import CookieJar
 
 from eisenberg.client import EisenbergClient
-from eisenberg.exceptions import AuthenticationError, MfaRequired
+from eisenberg.exceptions import AuthenticationError, AuthServiceError, MfaRequired
 from eisenberg.models import FactorType
 
 OCAPI = "https://ocapi-app.arlo.com"
@@ -492,6 +492,27 @@ class TestAuthFailure:
             async with client:
                 with pytest.raises(AuthenticationError):
                     await client.login()
+
+
+class TestErrorsThatAreNoVerdict:
+    """Only a 401 from /api/auth rules on the credentials.
+
+    Any other error code used to be an AuthenticationError as well, so a
+    server fault during the coordinator's token refresh became a reauth, and
+    HA stops refreshing a coordinator after ConfigEntryAuthFailed.
+    """
+
+    async def test_auth_server_error_is_not_an_auth_failure(self) -> None:
+        with aioresponses() as m:
+            m.post(
+                f"{OCAPI}/api/auth",
+                payload={"data": {}, "meta": {"code": 500, "error": "9999", "message": "oops"}},
+            )
+            client = make_client()
+            async with client:
+                with pytest.raises(AuthServiceError, match="500") as caught:
+                    await client.login()
+            assert not isinstance(caught.value, AuthenticationError)
 
 
 class TestHeaders:

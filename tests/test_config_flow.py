@@ -10,22 +10,30 @@ the flow calls into.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import re
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import aiohttp
 import pytest
 from aioresponses import aioresponses
+from homeassistant.data_entry_flow import FlowResultType
 
 if TYPE_CHECKING:
+    from collections.abc import Coroutine
+
     from aiohttp import CookieJar
 
+from custom_components.eisenberg.config_flow import EisenbergConfigFlow
+from custom_components.eisenberg.const import DOMAIN
 from eisenberg.client import EisenbergClient
 from eisenberg.exceptions import (
     AuthenticationError,
+    AuthServiceError,
     MfaRequired,
     RateLimitedError,
+    TransientAPIError,
 )
 from eisenberg.models import SecondFactor
 
@@ -481,3 +489,135 @@ class TestTrustCookiePersistence:
         jar = aiohttp.CookieJar(unsafe=True)
         jar.update_cookies({"__cf_bm": "transient"}, URL("https://myapi.arlo.com/"))
         assert _serialize_cookies(jar) == []
+
+
+class _FlakyClient:
+    """The flow's client, with Arlo out of reach on every call."""
+
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+        self.closed = False
+
+    async def __aenter__(self) -> _FlakyClient:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        self.closed = True
+
+    async def login(self) -> None:
+        raise self.error
+
+    async def start_mfa(self, factor: SecondFactor) -> str:
+        raise self.error
+
+    async def try_finish_auth(self, factor_auth_code: str, otp: str | None = None) -> bool:
+        raise self.error
+
+
+class _Hass:
+    def __init__(self) -> None:
+        self.tasks: list[asyncio.Task[None]] = []
+
+    def async_create_task(self, target: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+        task = asyncio.get_running_loop().create_task(target)
+        self.tasks.append(task)
+        return task
+
+
+_UNREACHABLE = [
+    TransientAPIError("POST /api/finishAuth returned 403 text/html, not JSON"),
+    aiohttp.ClientOSError(-3, "Temporary failure in name resolution"),
+    TimeoutError(),
+    AuthServiceError("Auth failed: 500 9999 oops"),
+]
+_UNREACHABLE_IDS = ["waf-block-page", "dns", "timeout", "auth-service-error"]
+
+
+def _flow(client: _FlakyClient) -> EisenbergConfigFlow:
+    flow = EisenbergConfigFlow()
+    flow.handler = DOMAIN
+    flow.flow_id = "flow-1"
+    flow.hass = _Hass()  # type: ignore[assignment]
+    flow._client = client  # type: ignore[assignment]
+    flow._factors = [_push_factor(), _email_factor()]
+    flow._selected_factor = _push_factor()
+    flow._factor_auth_code = "code"
+    flow._new_client = lambda: None  # type: ignore[method-assign]
+    return flow
+
+
+class TestFlowStepsSurviveArloBeingUnreachable:
+    """Only the first step had a catch-all; every later one let a transient
+    error escape as "Unknown error occurred" (#35's symptom), and mid-MFA the
+    user had to start over and fire a new challenge."""
+
+    @pytest.mark.parametrize("error", _UNREACHABLE, ids=_UNREACHABLE_IDS)
+    @pytest.mark.parametrize("step", ["push_approval", "reauth_push"])
+    async def test_push_step_can_be_submitted_again(self, step: str, error: BaseException) -> None:
+        client = _FlakyClient(error)
+        flow = _flow(client)
+        result = await getattr(flow, f"async_step_{step}")({})
+        assert result["type"] is FlowResultType.FORM
+        assert result["step_id"] == step
+        assert result["errors"] == {"base": "cannot_connect"}
+        assert flow._client is client, "the pending challenge needs this session"
+
+    @pytest.mark.parametrize("error", _UNREACHABLE, ids=_UNREACHABLE_IDS)
+    @pytest.mark.parametrize("step", ["otp_entry", "reauth_otp"])
+    async def test_otp_step_can_be_submitted_again(self, step: str, error: BaseException) -> None:
+        client = _FlakyClient(error)
+        flow = _flow(client)
+        flow._selected_factor = _email_factor()
+        result = await getattr(flow, f"async_step_{step}")({"otp": "123456"})
+        assert result["type"] is FlowResultType.FORM
+        assert result["step_id"] == step
+        assert result["errors"] == {"base": "cannot_connect"}
+        assert flow._client is client
+
+    @pytest.mark.parametrize("error", _UNREACHABLE, ids=_UNREACHABLE_IDS)
+    @pytest.mark.parametrize(
+        ("fire", "picker"),
+        [("_fire_mfa", "pick_factor"), ("_fire_mfa_reauth", "reauth_pick_factor")],
+    )
+    async def test_challenge_not_sent_goes_back_to_the_picker(
+        self, fire: str, picker: str, error: BaseException
+    ) -> None:
+        client = _FlakyClient(error)
+        flow = _flow(client)
+        result = await getattr(flow, fire)()
+        assert result["type"] is FlowResultType.FORM
+        assert result["step_id"] == picker
+        assert result["errors"] == {"base": "cannot_connect"}
+        assert flow._client is client
+
+    @pytest.mark.parametrize("error", _UNREACHABLE, ids=_UNREACHABLE_IDS)
+    @pytest.mark.parametrize(
+        ("step", "user_input"),
+        [("reauth_confirm", {}), ("reauth_password", {"password": "pw"})],
+    )
+    async def test_reauth_login_shows_cannot_connect(
+        self, step: str, user_input: dict[str, str], error: BaseException
+    ) -> None:
+        client = _FlakyClient(error)
+        flow = _flow(client)
+        result = await getattr(flow, f"async_step_{step}")(user_input)
+        assert result["type"] is FlowResultType.FORM
+        assert result["step_id"] == step
+        assert result["errors"] == {"base": "cannot_connect"}
+        assert client.closed
+
+
+class TestAbandonedFlowClosesItsSession:
+    async def test_removing_a_flow_mid_mfa_closes_the_client(self) -> None:
+        client = _FlakyClient(TimeoutError())
+        flow = _flow(client)
+        flow.async_remove()
+        await asyncio.gather(*flow.hass.tasks)  # type: ignore[attr-defined]
+        assert client.closed
+        assert flow._client is None
+
+    async def test_a_finished_flow_has_nothing_left_to_close(self) -> None:
+        flow = _flow(_FlakyClient(TimeoutError()))
+        flow._client = None
+        flow.async_remove()
+        assert flow.hass.tasks == []  # type: ignore[attr-defined]
