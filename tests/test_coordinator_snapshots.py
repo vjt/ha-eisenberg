@@ -12,6 +12,8 @@ land in the same cache/archive/push path, for cameras and doorbells alike.
 
 from __future__ import annotations
 
+import asyncio
+from types import SimpleNamespace
 from typing import Any
 
 from custom_components.eisenberg.coordinator import EisenbergCoordinator
@@ -46,6 +48,19 @@ class _RecordingCoordinator:
         self.coord._cache_image_bytes = _cache  # type: ignore[method-assign]
         self.coord._archive_media = _archive  # type: ignore[method-assign]
         self.coord._push_to_entities = _push  # type: ignore[method-assign]
+        # Downloads run as entry background tasks, off the MQTT pipeline.
+        self.tasks: list[asyncio.Task[None]] = []
+        self.coord._media_locks = {}
+        self.coord.hass = SimpleNamespace()  # type: ignore[assignment]
+        self.coord.entry = SimpleNamespace(  # type: ignore[assignment]
+            async_create_background_task=lambda _hass, coro, name: self.tasks.append(
+                asyncio.get_running_loop().create_task(coro, name=name)
+            )
+        )
+
+    async def settle(self) -> None:
+        """Let the background downloads finish."""
+        await asyncio.gather(*self.tasks)
 
 
 def _payload(url: str) -> dict[str, Any]:
@@ -60,21 +75,25 @@ class TestLastImageSnapshot:
     async def test_records_presigned_url(self) -> None:
         rec = _RecordingCoordinator()
         await rec.coord._handle_last_image_snapshot(LAST_IMAGE_TOPIC, _payload(LAST_IMAGE_URL))
+        await rec.settle()
         assert rec.coord.latest_snapshots[CAM] == LAST_IMAGE_URL
 
     async def test_caches_bytes_before_url_expires(self) -> None:
         rec = _RecordingCoordinator()
         await rec.coord._handle_last_image_snapshot(LAST_IMAGE_TOPIC, _payload(LAST_IMAGE_URL))
+        await rec.settle()
         assert rec.cached == [(CAM, LAST_IMAGE_URL)]
 
     async def test_archives_as_snapshot(self) -> None:
         rec = _RecordingCoordinator()
         await rec.coord._handle_last_image_snapshot(LAST_IMAGE_TOPIC, _payload(LAST_IMAGE_URL))
+        await rec.settle()
         assert rec.archived == [(CAM, LAST_IMAGE_URL, "snapshot", "jpg")]
 
     async def test_pushes_coordinator_update_so_tile_refreshes(self) -> None:
         rec = _RecordingCoordinator()
         await rec.coord._handle_last_image_snapshot(LAST_IMAGE_TOPIC, _payload(LAST_IMAGE_URL))
+        await rec.settle()
         assert rec.pushes == 1
 
     async def test_malformed_payload_does_not_cache(self) -> None:
@@ -84,12 +103,14 @@ class TestLastImageSnapshot:
         await rec.coord._handle_last_image_snapshot(
             LAST_IMAGE_TOPIC, {"action": "lastImageSnapshotAvailable", "properties": {}}
         )
+        await rec.settle()
         assert rec.coord.latest_snapshots == {}
         assert rec.cached == []
 
     async def test_short_topic_ignored(self) -> None:
         rec = _RecordingCoordinator()
         await rec.coord._handle_last_image_snapshot("d/X/out", _payload(LAST_IMAGE_URL))
+        await rec.settle()
         assert rec.coord.latest_snapshots == {}
 
 
@@ -102,6 +123,7 @@ class TestFullFrameSnapshotStillWorks:
             FULL_FRAME_TOPIC,
             {"properties": {"presignedFullFrameSnapshotUrl": FULL_FRAME_URL}},
         )
+        await rec.settle()
         assert rec.coord.latest_snapshots[CAM] == FULL_FRAME_URL
         assert rec.cached == [(CAM, FULL_FRAME_URL)]
         assert rec.archived == [(CAM, FULL_FRAME_URL, "snapshot", "jpg")]

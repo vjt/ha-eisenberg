@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable
+    from collections.abc import Awaitable, Callable, Coroutine, Iterable
 
 import aiohttp
 from homeassistant.config_entries import ConfigEntry
@@ -215,6 +215,10 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # expired or while the camera is disarmed (no live snapshots
         # possible from the cloud in that state).
         self.image_bytes: dict[str, bytes] = {}
+        # One lock per device for its media downloads, which run off the
+        # event pipeline (review I5): a device's images and clips still land,
+        # and its eisenberg_media events still fire, in arrival order.
+        self._media_locks: dict[str, asyncio.Lock] = {}
         self.motion_events: dict[str, MotionEvent] = {}  # device_id -> last event
         # device_id -> number of doorbell presses seen this session. A counter,
         # not a flag: entities compare it with the last value they acted on, so
@@ -1252,20 +1256,36 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 loggable(payload, 500),
             )
 
-    async def _store_snapshot(self, device_id: str, url: str) -> None:
-        """Record, cache, archive a snapshot URL and refresh the entities.
+    def _media_lock(self, device_id: str) -> asyncio.Lock:
+        return self._media_locks.setdefault(device_id, asyncio.Lock())
+
+    def _fetch_media_in_background(self, work: Coroutine[Any, Any, None], name: str) -> None:
+        """Run media downloads off the event pipeline.
+
+        The MQTT listen loop awaits each handler before it reads the next
+        packet, so a handler that downloaded a clip held up every other
+        camera's motion, a doorbell press, a mode change: for as long as the
+        download took, up to aiohttp's five-minute default (review I5).
+        """
+        self.entry.async_create_background_task(self.hass, work, name=f"{DOMAIN}_{name}")
+
+    def _store_snapshot(self, device_id: str, url: str) -> None:
+        """Record a snapshot URL, then cache and archive it in the background.
 
         Shared by both snapshot topics so the two delivery paths cannot
         drift apart.
         """
         self.latest_snapshots[device_id] = url
+        self._fetch_media_in_background(
+            self._download_snapshot(device_id, url), f"snapshot_{device_id}"
+        )
 
-        # Cache bytes immediately — presigned URLs expire.
-        await self._cache_image_bytes(device_id, url)
-        # Archive if configured
-        await self._archive_media(device_id, url, "snapshot", "jpg")
-
-        self._push_to_entities()
+    async def _download_snapshot(self, device_id: str, url: str) -> None:
+        async with self._media_lock(device_id):
+            # Cache bytes first — presigned URLs expire — and show them.
+            await self._cache_image_bytes(device_id, url)
+            self._push_to_entities()
+            await self._archive_media(device_id, url, "snapshot", "jpg")
 
     async def _handle_snapshot(self, topic: str, payload: dict[str, Any]) -> None:
         """Handle snapshot available notification."""
@@ -1278,7 +1298,7 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             snap = SnapshotAvailable.model_validate(properties)
             _LOGGER.debug("Snapshot available for %s", device_id)
-            await self._store_snapshot(device_id, snap.presigned_url)
+            self._store_snapshot(device_id, snap.presigned_url)
         except Exception:
             _LOGGER.warning(
                 "Failed to parse snapshot for %s: %s",
@@ -1297,7 +1317,7 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             snap = LastImageSnapshotAvailable.model_validate(properties)
             _LOGGER.debug("Last-image snapshot available for %s", device_id)
-            await self._store_snapshot(device_id, snap.presigned_url)
+            self._store_snapshot(device_id, snap.presigned_url)
         except Exception:
             _LOGGER.warning(
                 "Failed to parse last-image snapshot for %s: %s",
@@ -1332,59 +1352,26 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if feed_type == "motion":
             try:
                 event = MotionEvent.model_validate(payload)
-                self.motion_events[event.device_id] = event
-                _LOGGER.debug(
-                    "Motion event: device=%s category=%s",
-                    event.device_id,
-                    event.obj_category,
-                )
-
-                # Archive media
-                clip: Path | None = None
-                thumbnail: Path | None = None
-                if event.content_url:
-                    clip = await self._archive_media(
-                        event.device_id,
-                        event.content_url,
-                        f"motion_{(event.obj_category or 'unknown').lower()}",
-                        "mp4",
-                    )
-                if event.thumbnail_url:
-                    await self._cache_image_bytes(event.device_id, event.thumbnail_url)
-                    thumbnail = await self._archive_media(
-                        event.device_id,
-                        event.thumbnail_url,
-                        f"motion_{(event.obj_category or 'unknown').lower()}_thumb",
-                        "jpg",
-                    )
-                    self.latest_thumbnails[event.device_id] = event.thumbnail_url
-
-                # Fire HA event. Arlo's links are presigned: anyone holding
-                # one fetches the clip without credentials, and every event
-                # lands in the recorder database. Only the archived copies
-                # are named here.
-                self.hass.bus.async_fire(
-                    EVENT_MEDIA,
-                    {
-                        "device_id": event.device_id,
-                        "type": "motion",
-                        "category": event.obj_category,
-                        "categories": event.obj_categories,
-                        "duration": event.duration,
-                        "timestamp": event.utc_created_date,
-                        "content_file": str(clip) if clip else None,
-                        "content_media_id": self._media_source_id(clip),
-                        "thumbnail_file": str(thumbnail) if thumbnail else None,
-                        "thumbnail_media_id": self._media_source_id(thumbnail),
-                    },
-                )
-
-                self._push_to_entities()
             except Exception:
                 _LOGGER.warning(
                     "Failed to parse motion event: %s",
                     loggable(payload, 500),
                 )
+                return
+            self.motion_events[event.device_id] = event
+            if event.thumbnail_url:
+                self.latest_thumbnails[event.device_id] = event.thumbnail_url
+            _LOGGER.debug(
+                "Motion event: device=%s category=%s",
+                event.device_id,
+                event.obj_category,
+            )
+            # The detection sensors first: automations key on them and they
+            # need nothing downloaded. The media follows in the background.
+            self._push_to_entities()
+            self._fetch_media_in_background(
+                self._download_motion_media(event), f"motion_media_{event.device_id}"
+            )
 
         elif feed_type == "modeChange":
             try:
@@ -1408,6 +1395,46 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "Unknown feed type '%s': %s",
                 feed_type,
                 loggable(payload, 500),
+            )
+
+    async def _download_motion_media(self, event: MotionEvent) -> None:
+        """Cache and archive a motion event's media, then fire eisenberg_media.
+
+        The event fires once the archive is done, as it always has, so its
+        file fields stay filled in.
+        """
+        category = (event.obj_category or "unknown").lower()
+        clip: Path | None = None
+        thumbnail: Path | None = None
+        async with self._media_lock(event.device_id):
+            if event.thumbnail_url:
+                await self._cache_image_bytes(event.device_id, event.thumbnail_url)
+                self._push_to_entities()
+                thumbnail = await self._archive_media(
+                    event.device_id, event.thumbnail_url, f"motion_{category}_thumb", "jpg"
+                )
+            if event.content_url:
+                clip = await self._archive_media(
+                    event.device_id, event.content_url, f"motion_{category}", "mp4"
+                )
+
+            # Arlo's links are presigned: anyone holding one fetches the clip
+            # without credentials, and every event lands in the recorder
+            # database. Only the archived copies are named here.
+            self.hass.bus.async_fire(
+                EVENT_MEDIA,
+                {
+                    "device_id": event.device_id,
+                    "type": "motion",
+                    "category": event.obj_category,
+                    "categories": event.obj_categories,
+                    "duration": event.duration,
+                    "timestamp": event.utc_created_date,
+                    "content_file": str(clip) if clip else None,
+                    "content_media_id": self._media_source_id(clip),
+                    "thumbnail_file": str(thumbnail) if thumbnail else None,
+                    "thumbnail_media_id": self._media_source_id(thumbnail),
+                },
             )
 
     async def _handle_media_upload(self, topic: str, payload: dict[str, Any]) -> None:

@@ -9,6 +9,7 @@ The event names the archived copies instead, as files and media source ids.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from pathlib import Path
@@ -77,7 +78,15 @@ def _coord(
         config=SimpleNamespace(media_dirs={"local": str(media_root)}),
         async_add_executor_job=_run,
     )
-    coord.entry = SimpleNamespace(options={CONF_MEDIA_DIR: media_dir})  # type: ignore[assignment]
+    tasks: list[asyncio.Task[None]] = []
+    coord.entry = SimpleNamespace(  # type: ignore[assignment]
+        options={CONF_MEDIA_DIR: media_dir},
+        async_create_background_task=lambda _hass, coro, name: tasks.append(
+            asyncio.get_running_loop().create_task(coro, name=name)
+        ),
+        tasks=tasks,
+    )
+    coord._media_locks = {}
     coord._http_session = _Session(status, error)  # type: ignore[assignment]
     coord.motion_events = {}
     coord.latest_thumbnails = {}
@@ -89,6 +98,12 @@ def _coord(
     coord._cache_image_bytes = _cache  # type: ignore[method-assign]
     coord._push_to_entities = lambda: None  # type: ignore[method-assign]
     return coord, fired
+
+
+async def _feed(coord: EisenbergCoordinator, payload: dict[str, Any]) -> None:
+    """Deliver a feed notification and let its background downloads finish."""
+    await coord._handle_feed(FEED_TOPIC, payload)
+    await asyncio.gather(*coord.entry.tasks)  # type: ignore[attr-defined]
 
 
 def _motion(**extra: Any) -> dict[str, Any]:
@@ -108,13 +123,13 @@ def _motion(**extra: Any) -> dict[str, Any]:
 class TestMediaEvent:
     async def test_event_carries_no_link(self, tmp_path: Path) -> None:
         coord, fired = _coord(tmp_path, "local", 200, None)
-        await coord._handle_feed(FEED_TOPIC, _motion())
+        await _feed(coord, _motion())
         assert len(fired) == 1
         assert SECRET not in json.dumps(fired[0])
 
     async def test_event_names_the_archived_copies(self, tmp_path: Path) -> None:
         coord, fired = _coord(tmp_path, "local", 200, None)
-        await coord._handle_feed(FEED_TOPIC, _motion())
+        await _feed(coord, _motion())
         event = fired[0]
         clip = Path(event["content_file"])
         thumb = Path(event["thumbnail_file"])
@@ -129,7 +144,7 @@ class TestMediaEvent:
 
     async def test_event_keeps_the_motion_facts(self, tmp_path: Path) -> None:
         coord, fired = _coord(tmp_path, "local", 200, None)
-        await coord._handle_feed(FEED_TOPIC, _motion())
+        await _feed(coord, _motion())
         event = fired[0]
         assert event["device_id"] == CAM
         assert event["category"] == "Person"
@@ -139,7 +154,7 @@ class TestMediaEvent:
 
     async def test_archival_off_names_nothing(self, tmp_path: Path) -> None:
         coord, fired = _coord(tmp_path, "", 200, None)
-        await coord._handle_feed(FEED_TOPIC, _motion())
+        await _feed(coord, _motion())
         event = fired[0]
         assert event["content_file"] is None
         assert event["content_media_id"] is None
@@ -152,7 +167,7 @@ class TestLogsCarryNoLink:
     async def test_failed_download(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
         caplog.set_level(logging.DEBUG)
         coord, fired = _coord(tmp_path, "local", 403, None)
-        await coord._handle_feed(FEED_TOPIC, _motion())
+        await _feed(coord, _motion())
         assert "HTTP 403" in caplog.text
         assert SECRET not in caplog.text
         assert fired[0]["content_media_id"] is None
@@ -162,7 +177,7 @@ class TestLogsCarryNoLink:
     ) -> None:
         caplog.set_level(logging.DEBUG)
         coord, fired = _coord(tmp_path, "local", 200, ValueError(f"bad link {CLIP_URL}"))
-        await coord._handle_feed(FEED_TOPIC, _motion())
+        await _feed(coord, _motion())
         assert "ValueError" in caplog.text
         assert SECRET not in caplog.text
         assert fired[0]["content_file"] is None
@@ -173,7 +188,7 @@ class TestLogsCarryNoLink:
         coord, fired = _coord(tmp_path, "local", 200, None)
         payload = _motion()
         del payload["utcCreatedDate"]
-        await coord._handle_feed(FEED_TOPIC, payload)
+        await _feed(coord, payload)
         assert "Failed to parse motion event" in caplog.text
         assert SECRET not in caplog.text
         assert fired == []
@@ -197,3 +212,58 @@ class TestRedact:
             loggable({"deviceId": CAM, "url": CLIP_URL}, 20)
             == json.dumps({"deviceId": CAM, "url": REDACTED})[:20]
         )
+
+
+class _GatedSession(_Session):
+    """Arlo's media host, holding every download until released."""
+
+    def __init__(self) -> None:
+        super().__init__(200, None)
+        self.release = asyncio.Event()
+
+    def get(self, url: str) -> _Resp:
+        gate = self.release
+
+        class _Held(_Resp):
+            async def read(self) -> bytes:
+                await gate.wait()
+                return await super().read()
+
+        return _Held(200, url.encode())
+
+
+class TestDownloadsDoNotHoldUpTheEventStream:
+    """Review I5: the MQTT listen loop awaits each handler before reading the
+    next packet, and the motion handler downloaded the clip and thumbnail
+    (twice) before it turned the detection sensors on. Every other event, a
+    doorbell press, another camera's motion, a mode change, waited for that,
+    for up to aiohttp's five-minute default per download."""
+
+    async def test_detection_is_published_while_the_download_is_pending(
+        self, tmp_path: Path
+    ) -> None:
+        coord, fired = _coord(tmp_path, "local", 200, None)
+        session = _GatedSession()
+        coord._http_session = session  # type: ignore[assignment]
+        pushes: list[int] = []
+        coord._push_to_entities = lambda: pushes.append(1)  # type: ignore[method-assign]
+
+        await asyncio.wait_for(coord._handle_feed(FEED_TOPIC, _motion()), timeout=1)
+        assert coord.motion_events[CAM].obj_categories == ["Person"]
+        assert pushes, "the Person sensor must not wait for the clip"
+        assert fired == [], "eisenberg_media still names the archived files"
+
+        session.release.set()
+        await asyncio.gather(*coord.entry.tasks)  # type: ignore[attr-defined]
+        assert fired[0]["content_file"] is not None
+
+    async def test_one_device_s_media_still_lands_in_order(self, tmp_path: Path) -> None:
+        coord, fired = _coord(tmp_path, "local", 200, None)
+        session = _GatedSession()
+        coord._http_session = session  # type: ignore[assignment]
+
+        await coord._handle_feed(FEED_TOPIC, _motion(utcCreatedDate=1))
+        await coord._handle_feed(FEED_TOPIC, _motion(utcCreatedDate=2))
+        session.release.set()
+        await asyncio.gather(*coord.entry.tasks)  # type: ignore[attr-defined]
+        assert [event["timestamp"] for event in fired] == [1, 2]

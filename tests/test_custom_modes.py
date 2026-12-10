@@ -19,6 +19,7 @@ empty name; like pyaarlo, the key stands in for the name.
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import Any
 
@@ -146,8 +147,16 @@ class TestModeEvents:
         coord.hass = SimpleNamespace(  # type: ignore[assignment]
             bus=SimpleNamespace(async_fire=lambda _type, data: fired.append(data))  # type: ignore[misc]
         )
-        coord.entry = SimpleNamespace(options={})  # type: ignore[assignment]
+        tasks: list[asyncio.Task[None]] = []
+        coord.entry = SimpleNamespace(  # type: ignore[assignment]
+            options={},
+            async_create_background_task=lambda _hass, coro, name: tasks.append(
+                asyncio.get_running_loop().create_task(coro, name=name)
+            ),
+        )
         coord.motion_events = {}
+        coord.latest_thumbnails = {}
+        coord._media_locks = {}
         await coord._handle_feed(
             "u/USER/in/feed/live",
             {
@@ -162,6 +171,7 @@ class TestModeEvents:
                 "action": "new",
             },
         )
+        await asyncio.gather(*tasks)
         assert coord.motion_events[GW].obj_categories == ["Person"]
         assert coord.motion_events[GW].active_mode == UUID
         assert [e["category"] for e in fired] == ["Person"]
