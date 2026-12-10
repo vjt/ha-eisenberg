@@ -299,6 +299,13 @@ table above the first one exists because somebody did.
   tile keeps showing the last cached image instead.
 - When Arlo has MFA enabled, the trust cookie it issues lasts about 14
   days. When it expires, HA fires a reauth; one click re-fires a push.
+- A device shared between two Arlo accounts can be set up from only one of
+  them. Each account is its own config entry, but entities are identified by
+  the Arlo device ID, which is the camera's own and the same in both
+  accounts; the second account's entities for that device are dropped as
+  duplicates ("does not generate unique IDs"). The same goes for the mode
+  select of a location both accounts see. Devices that are not shared are
+  unaffected, so two accounts with separate cameras work side by side.
 - Arlo changes things without notice — they disabled MFA service-wide on
   6 October 2026 and broke every third-party client within the hour. If
   the integration suddenly can't log in, check the issue tracker before
