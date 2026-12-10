@@ -32,12 +32,13 @@ has expired must reach the user as a reauth flow, not be retried forever.
 from __future__ import annotations
 
 import asyncio
-from types import SimpleNamespace
+import logging
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
 import pytest
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from custom_components.eisenberg.coordinator import EisenbergCoordinator
 from eisenberg import (
@@ -108,10 +109,54 @@ class _FakeHass:
         return func(*args)
 
 
+class _LiveStream:
+    """A connected MQTT stream, as far as the coordinator can tell."""
+
+    is_alive = True
+    subscribe_outcome = None
+
+    def __init__(self, **_kwargs: Any) -> None:
+        self.disconnected = False
+
+    def on(self, *args: Any) -> None:
+        pass
+
+    def on_disconnect(self, *args: Any) -> None:
+        pass
+
+    async def connect(self) -> None:
+        return None
+
+    async def disconnect(self) -> None:
+        self.disconnected = True
+
+
+class _Entry:
+    def __init__(self, hass: _FakeHass) -> None:
+        self._hass = hass
+        self.reauths = 0
+
+    def async_create_background_task(
+        self, hass: Any, target: Coroutine[Any, Any, Any], name: str
+    ) -> asyncio.Task[Any]:
+        return self._hass.async_create_background_task(target, name)
+
+    def async_start_reauth(self, hass: Any) -> None:
+        self.reauths += 1
+
+
 def _coordinator(client: _FakeClient) -> Any:
     """A coordinator with only the HA and network boundaries stubbed."""
     coord = EisenbergCoordinator.__new__(EisenbergCoordinator)
     coord.hass = _FakeHass()  # type: ignore[assignment]
+    coord.entry = _Entry(coord.hass)  # type: ignore[assignment]
+    # DataUpdateCoordinator state that __init__ would have set.
+    coord.name = "eisenberg"
+    coord.logger = logging.getLogger("custom_components.eisenberg.coordinator")
+    coord._listeners = {}
+    coord.last_update_success = True
+    coord.last_exception = None
+    coord._mqtt_connected_before = False
     coord.client = client  # type: ignore[assignment]
     coord._devices = [_camera()]
     coord._mqtt = None
@@ -147,6 +192,7 @@ def _record_ensure_mqtt(coord: Any) -> list[int]:
 
     async def _ensure() -> bool:
         calls.append(1)
+        coord._mqtt = _LiveStream()
         return True
 
     coord._ensure_mqtt = _ensure  # type: ignore[method-assign]
@@ -240,7 +286,7 @@ class TestTerminalAuthFailuresStillSurface:
 class TestEnsureMqttIsIdempotent:
     async def test_no_second_stream_when_one_is_already_up(self) -> None:
         coord = _coordinator(_FakeClient())
-        existing = object()
+        existing = _LiveStream()
         coord._mqtt = existing
 
         assert await coord._ensure_mqtt() is True
@@ -418,6 +464,8 @@ class TestBrokerRefusingTheToken:
     @staticmethod
     def _broker(accepts: str, tokens_seen: list[str]) -> type:
         class _Stream:
+            is_alive = True
+
             def __init__(self, **kwargs: Any) -> None:
                 self.token = kwargs["token"]
                 self.subscribe_outcome = None
@@ -462,7 +510,7 @@ class TestBrokerRefusingTheToken:
         client = _FakeClient(refresh_error=MfaRequired(factors=[]))
         coord = _coordinator(client)
         reauths: list[int] = []
-        coord.entry = SimpleNamespace(async_start_reauth=lambda hass: reauths.append(1))
+        coord.entry.async_start_reauth = lambda hass: reauths.append(1)
         tokens_seen: list[str] = []
         import custom_components.eisenberg.coordinator as module
 
@@ -472,3 +520,157 @@ class TestBrokerRefusingTheToken:
         assert tokens_seen == ["a-token"], "no second connect with the dead token"
         assert reauths == [1]
         assert coord._mqtt is None
+
+
+class TestEntitiesFollowTheEventStream:
+    """Review I6: an MQTT outage never showed in HA.
+
+    Nothing set last_update_success to False, and every pushed frame forced it
+    back to True, so a broker that was gone for good left every entity
+    "available" with frozen state: for a security camera, "all quiet".
+    """
+
+    async def test_giving_up_the_backoff_marks_entities_unavailable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        coord = _coordinator(_FakeClient())
+        notified: list[int] = []
+        coord._listeners = {object(): (lambda: notified.append(1), None)}
+
+        async def _down() -> bool:
+            return False
+
+        coord._ensure_mqtt = _down  # type: ignore[method-assign]
+        import custom_components.eisenberg.coordinator as module
+
+        monkeypatch.setattr(module, "MQTT_RECONNECT_BACKOFF", (0.0, 0.0))
+        await coord._reconnect_mqtt_with_backoff()
+        assert coord.last_update_success is False
+        assert notified, "entities must be told to re-read their availability"
+
+    async def test_a_pushed_frame_does_not_make_them_available_again(self) -> None:
+        coord = _coordinator(_FakeClient())
+        del coord._push_to_entities  # the real one
+        coord.last_update_success = False
+        await coord._handle_basestation(
+            "d/CLOUD/out/basestation/is",
+            {"from": "BASE", "properties": {"connectionState": "available"}},
+        )
+        assert coord.last_update_success is False
+
+    async def test_a_tick_that_cannot_reconnect_fails_after_its_other_steps(self) -> None:
+        coord = _coordinator(_FakeClient())
+        steps: list[str] = []
+
+        async def _down() -> bool:
+            steps.append("reconnect")
+            return False
+
+        async def _refresh() -> None:
+            steps.append("refresh")
+
+        coord._ensure_mqtt = _down  # type: ignore[method-assign]
+        coord._refresh_device_properties = _refresh  # type: ignore[method-assign]
+        coord.client.token_needs_refresh = lambda: False  # type: ignore[method-assign]
+        with pytest.raises(UpdateFailed):
+            await coord._async_update_data()
+        assert steps == ["reconnect", "refresh"]
+
+    async def test_reconnecting_makes_them_available(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        coord = _coordinator(_FakeClient())
+        coord.last_update_success = False
+        import custom_components.eisenberg.coordinator as module
+
+        monkeypatch.setattr(module, "MQTTEventStream", _LiveStream)
+        assert await coord._ensure_mqtt() is True
+        assert coord.last_update_success is True
+
+
+class TestResyncAfterReconnect:
+    """Review I6: nothing was re-read after a reconnect.
+
+    A mode changed in the Arlo app during the gap stayed wrong in the select
+    (and in request_snapshot's standby guard) until the next mode event.
+    """
+
+    async def test_first_connect_reads_nothing_later_ones_resync(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from eisenberg.models import ActiveModeState, LocationState
+
+        client = _FakeClient()
+        coord = _coordinator(client)
+        location = LocationState(
+            location_id="LOC", gateway_device_ids=[CAM], active_mode="armAway"
+        )
+        coord.locations = {"LOC": location}
+        reads: list[str] = []
+
+        async def _get_active_mode(location_id: str) -> ActiveModeState:
+            reads.append(location_id)
+            return ActiveModeState.model_validate(
+                {"properties": {"mode": "standby"}, "revision": 7}
+            )
+
+        client.get_active_mode = _get_active_mode  # type: ignore[attr-defined]
+        import custom_components.eisenberg.coordinator as module
+
+        monkeypatch.setattr(module, "MQTTEventStream", _LiveStream)
+
+        assert await coord._ensure_mqtt() is True
+        await asyncio.gather(*coord.hass.tasks)
+        assert reads == [], "setup reads everything itself right after the first connect"
+
+        coord._mqtt = None  # the stream dropped
+        assert await coord._ensure_mqtt() is True
+        await asyncio.gather(*coord.hass.tasks)
+        assert reads == ["LOC"]
+        assert location.active_mode == "standby"
+        assert location.mode_revision == 7
+
+
+class TestDeadStreamIsRebuilt:
+    async def test_a_stream_that_stopped_reading_is_replaced(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review P2: a non-None handle was the only liveness test."""
+        coord = _coordinator(_FakeClient())
+        dead = _LiveStream()
+        dead.is_alive = False  # type: ignore[misc]
+        coord._mqtt = dead
+        import custom_components.eisenberg.coordinator as module
+
+        monkeypatch.setattr(module, "MQTTEventStream", _LiveStream)
+        assert await coord._ensure_mqtt() is True
+        assert dead.disconnected
+        assert coord._mqtt is not dead
+
+
+class TestShutdownRunsEveryStep:
+    async def test_a_failing_mqtt_disconnect_still_stops_sse_and_the_session(self) -> None:
+        """Review P3: the first failing step aborted the rest of the teardown."""
+        coord = _coordinator(_FakeClient())
+        stopped: list[str] = []
+
+        class _BrokenStream(_LiveStream):
+            async def disconnect(self) -> None:
+                raise aiohttp.ClientConnectionResetError("Cannot write to closing transport")
+
+        class _SSE:
+            async def stop(self) -> None:
+                stopped.append("sse")
+
+        class _Session:
+            async def close(self) -> None:
+                stopped.append("session")
+
+        coord._mqtt = _BrokenStream()
+        coord._sse = _SSE()
+        coord._http_session = _Session()
+        with pytest.raises(aiohttp.ClientConnectionResetError):
+            await coord.async_shutdown()
+        assert stopped == ["sse", "session"]
+        assert coord._mqtt is None
+        assert coord._http_session is None

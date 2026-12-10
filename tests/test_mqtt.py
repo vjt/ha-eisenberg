@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 import aiohttp
 import pytest
 
+from eisenberg import mqtt as mqtt_module
 from eisenberg.exceptions import MQTTAuthError
 from eisenberg.mqtt import MQTTEventStream, TopicRouter, build_subscribe_topics
 from eisenberg.mqtt_codec import _encode_remaining_length
@@ -234,3 +235,112 @@ class TestConnackRefusal:
         with pytest.raises(ConnectionError) as caught:
             await stream.connect()
         assert not isinstance(caught.value, MQTTAuthError)
+
+
+class _StallingWS(_FakeWS):
+    """Delivers its frames, then goes silent without closing: a dead path."""
+
+    async def receive(self) -> SimpleNamespace:
+        if self._frames:
+            return SimpleNamespace(type=aiohttp.WSMsgType.BINARY, data=self._frames.pop(0))
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+
+def _stream_on(ws: _FakeWS) -> MQTTEventStream:
+    return MQTTEventStream(
+        mqtt_url="wss://broker",
+        user_id="USER",
+        token="TOKEN",
+        x_cloud_ids=["BASE"],
+        extra_topics=[],
+        http_session=_FakeSession(ws),  # type: ignore[arg-type]
+    )
+
+
+class TestHandshakeIsBounded:
+    """Review I4: the handshake waited on ws.receive() with no bound.
+
+    aiohttp's websocket has no receive timeout by default, and the caller
+    holds the coordinator's reconnect lock across connect(): a path that died
+    after SUBSCRIBE froze setup, or the health tick, for good.
+    """
+
+    @pytest.mark.parametrize(
+        "frames",
+        [[], [CONNACK_OK]],
+        ids=["silent-before-connack", "silent-before-suback"],
+    )
+    async def test_a_silent_broker_fails_the_connect_and_closes_the_socket(
+        self, frames: list[bytes], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(mqtt_module, "RECEIVE_TIMEOUT", 0.05)
+        ws = _StallingWS(frames)
+        stream = _stream_on(ws)
+        with pytest.raises(ConnectionError, match="silent"):
+            await asyncio.wait_for(stream.connect(), timeout=2)
+        assert ws.closed
+        assert not stream.is_alive
+
+
+def _malformed_publish() -> bytes:
+    """A PUBLISH whose topic is not UTF-8: framed right, unparseable."""
+    body = (2).to_bytes(2, "big") + b"\xff\xfe" + b"{}"
+    return bytes([0x30, len(body)]) + body
+
+
+class TestListenLoopNeverDiesSilently:
+    """Review P2: an exception in the loop ended the task without a word.
+
+    The owner kept a stream that looked connected, the keepalive kept the
+    broker's socket open, and no event arrived until a reload.
+    """
+
+    async def test_a_malformed_publish_is_dropped_and_the_rest_delivered(self) -> None:
+        received: list[str] = []
+        stream = await _stream_with_frames(
+            [
+                CONNACK_OK,
+                SUBACK_TWO_GRANTED,
+                _malformed_publish() + _publish(SNAPSHOT_TOPIC, b"{}"),
+            ],
+            received,
+        )
+        await _run_until_drained(stream)
+        assert received == [SNAPSHOT_TOPIC]
+
+    async def test_any_failure_in_the_loop_reports_the_disconnect(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ws = _StallingWS([CONNACK_OK, SUBACK_TWO_GRANTED, _publish(SNAPSHOT_TOPIC, b"{}")])
+        stream = _stream_on(ws)
+        dropped = asyncio.Event()
+        stream.on_disconnect(dropped.set)
+
+        def _boom(_data: bytes) -> Any:
+            raise ValueError("codec bug")
+
+        monkeypatch.setattr(mqtt_module, "parse_publish", _boom)
+        await stream.connect()
+        await asyncio.wait_for(dropped.wait(), timeout=2)
+        assert not stream.is_alive
+        assert ws.closed, "the socket is closed, so the keepalive stops pinging it"
+        await stream.disconnect()
+
+
+class _ClosingTransportWS(_FakeWS):
+    """What aiohttp does when the peer has dropped the transport."""
+
+    async def send_bytes(self, data: bytes) -> None:
+        raise aiohttp.ClientConnectionResetError("Cannot write to closing transport")
+
+
+class TestDisconnectOnADroppedTransport:
+    """Review P3: DISCONNECT on a closing transport raised, and failed the unload."""
+
+    async def test_disconnect_still_closes(self) -> None:
+        ws = _ClosingTransportWS([])
+        stream = _stream_on(ws)
+        stream._ws = ws  # type: ignore[assignment]
+        await stream.disconnect()
+        assert ws.closed

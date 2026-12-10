@@ -26,7 +26,7 @@ from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers.event import async_track_time_interval
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from eisenberg import (
     EVENT_STREAM_URL,
@@ -179,6 +179,9 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # one into existence and leave an orphan listening in the background.
         self._mqtt_lock = asyncio.Lock()
         self._reconnect_task: asyncio.Task[None] | None = None
+        # Whether a stream has been up before: every later connect follows a
+        # gap whose events were lost, and re-reads what it can (review I6).
+        self._mqtt_connected_before = False
         # SSE supplement, open only while the broker leaves a device resource
         # uncovered (issue #38). _sse_resources maps each such resource
         # ("cameras/<id>") to its device's xCloudId — the only frames SSE
@@ -486,11 +489,25 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         case of 90 minutes (#35), and said he was not claiming a defect from
         it; he had found the reason the token in that same report expired.
 
-        Entities get their update; the schedule is left alone.
+        Entities get their update; the schedule is left alone. So is their
+        availability: it follows the event stream (see _set_event_stream_up),
+        and forcing it on with every frame (an SSE frame, a REST reply) kept
+        entities "available" through an MQTT outage (review I6).
         """
         self.data = self.data or {}
-        self.last_update_success = True
         self.async_update_listeners()
+
+    @property
+    def _mqtt_expected(self) -> bool:
+        """Whether this account has an event stream to keep up at all."""
+        return bool(self.client.mqtt_url and self._devices)
+
+    def _set_event_stream_up(self) -> None:
+        """The stream is (back) up: entities are live again."""
+        if not self.last_update_success:
+            self.last_update_success = True
+            self.last_exception = None
+            self.async_update_listeners()
 
     async def call_with_session_retry[T](
         self,
@@ -1847,7 +1864,14 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         async with self._mqtt_lock:
             if self._mqtt is not None:
-                return True
+                if self._mqtt.is_alive:
+                    return True
+                # Present but no longer reading: a stream whose listen loop
+                # ended without reporting it. Discard it and build anew
+                # rather than call it connected (review P2).
+                _LOGGER.warning("MQTT stream found dead; reconnecting")
+                stale, self._mqtt = self._mqtt, None
+                await stale.disconnect()
             if not self.client.mqtt_url:
                 return False
             x_cloud_ids = list(dict.fromkeys(d.x_cloud_id for d in self._devices))
@@ -1914,7 +1938,48 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception:
             # The supplement is best-effort; MQTT is up and stays up.
             _LOGGER.warning("Could not set up the SSE supplement", exc_info=True)
+        self._set_event_stream_up()
+        if self._mqtt_connected_before:
+            # Run apart from the lock and from whoever reconnected: it is a
+            # handful of REST calls, and the tick must not wait on them.
+            self.entry.async_create_background_task(
+                self.hass,
+                self._resync_after_reconnect(),
+                name=f"{DOMAIN}_resync_after_reconnect",
+            )
+        self._mqtt_connected_before = True
         return True
+
+    async def _resync_after_reconnect(self) -> None:
+        """Re-read what the stream could not deliver while it was down.
+
+        A mode changed in the Arlo app during the gap left the select, and
+        request_snapshot's standby guard, wrong until the next mode event; a
+        lost `motionDetected: false` left Motion on. The design spec's "On
+        reconnect: re-subscribe, re-fetch device state via REST" (review I6).
+        The siren has no REST read; its next frame corrects it.
+        """
+        for location in list(self.locations.values()):
+            try:
+                state = await self.call_with_session_retry(
+                    "get_active_mode",
+                    functools.partial(self.client.get_active_mode, location.location_id),
+                )
+            except ConfigEntryAuthFailed:
+                return
+            except Exception:
+                _LOGGER.warning(
+                    "Could not re-read the mode of location %s after reconnecting",
+                    location.location_id,
+                    exc_info=True,
+                )
+                continue
+            location.mode_revision = state.revision or location.mode_revision
+            if state.properties is not None:
+                location.set_mode(state.properties.mode, state.properties.custom)
+        await self._bring_up_base_stations()
+        await self._refresh_device_properties()
+        self._push_to_entities()
 
     async def _reconnect_mqtt_with_backoff(self) -> None:
         """Rebuild the dropped stream on an escalating backoff.
@@ -1935,6 +2000,11 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "MQTT still down after %d attempts; the %d-minute health check will keep trying",
             len(MQTT_RECONNECT_BACKOFF),
             int(HEALTH_CHECK_INTERVAL.total_seconds() // 60),
+        )
+        # No longer a blip: the entities' state is frozen, and for a camera
+        # "nothing reported" reads as "all quiet". Say so (review I6).
+        self.async_set_update_error(
+            UpdateFailed(f"Arlo event stream down after {len(MQTT_RECONNECT_BACKOFF)} attempts")
         )
 
     async def _handle_mqtt_disconnect(self, stream: MQTTEventStream) -> None:
@@ -2092,21 +2162,48 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # device list, which only tells us anything if we read it again.
         await self._refresh_device_properties()
 
+        # Last, so every step above has run: with the event stream still
+        # down after this tick's reconnect, the entities are not live, and
+        # HA marks them unavailable until a connect succeeds (review I6).
+        if self._mqtt_expected and self._mqtt is None:
+            raise UpdateFailed("Arlo event stream is down")
         return {}
 
     async def async_shutdown(self) -> None:
-        """Clean shutdown."""
-        if self._reconnect_task is not None:
-            self._reconnect_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._reconnect_task
-            self._reconnect_task = None
-        if self._mqtt:
-            await self._mqtt.disconnect()
-            self._mqtt = None
-        if self._sse is not None:
-            await self._sse.stop()
-            self._sse = None
-        if self._http_session:
-            await self._http_session.close()
-            self._http_session = None
+        """Clean shutdown.
+
+        Every step runs whatever happened to the one before: a failing MQTT
+        disconnect used to skip stopping SSE and closing the HTTP session,
+        and fail the unload with it (review P3). The first error still
+        propagates once all of them have run.
+        """
+        async with contextlib.AsyncExitStack() as stack:
+            # Callbacks run last-in, first-out.
+            stack.push_async_callback(self._close_http_session)
+            stack.push_async_callback(self._stop_sse)
+            stack.push_async_callback(self._stop_mqtt)
+            stack.push_async_callback(self._cancel_background_work)
+
+    async def _cancel_background_work(self) -> None:
+        for task in (self._reconnect_task, self._login_task):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        self._reconnect_task = None
+        self._login_task = None
+
+    async def _stop_mqtt(self) -> None:
+        stream, self._mqtt = self._mqtt, None
+        if stream is not None:
+            await stream.disconnect()
+
+    async def _stop_sse(self) -> None:
+        sse, self._sse = self._sse, None
+        if sse is not None:
+            await sse.stop()
+
+    async def _close_http_session(self) -> None:
+        session, self._http_session = self._http_session, None
+        if session is not None:
+            await session.close()

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import struct
 from collections.abc import Callable
 from typing import Any
 
@@ -41,6 +42,13 @@ PINGRESP = 13
 
 # SUBACK return code signalling the broker refused a topic filter.
 SUBACK_FAILURE = 0x80
+
+# Keepalive we ask the broker for in CONNECT, and how long a silent socket is
+# trusted: MQTT 3.1.1 (3.1.2.10) has the server drop a client it has not
+# heard from in one and a half keepalive periods, and we hold the broker to
+# the same rule, during the handshake as much as afterwards.
+KEEPALIVE_SECONDS = 60
+RECEIVE_TIMEOUT = KEEPALIVE_SECONDS * 1.5
 
 # CONNACK return codes refusing the credentials (MQTT 3.1.1, 3.2.2.3):
 # 4 = bad user name or password, 5 = not authorized. The password is the
@@ -164,6 +172,11 @@ class MQTTEventStream:
         """Register a callback for when the connection drops."""
         self._on_disconnect = callback
 
+    @property
+    def is_alive(self) -> bool:
+        """True while the listen loop is running and reading the socket."""
+        return self._running and self._listen_task is not None and not self._listen_task.done()
+
     async def connect(self) -> None:
         """Connect to MQTT broker, subscribe, and start listening."""
         # Drop any bytes left over from a previous session — a reconnect on
@@ -188,15 +201,41 @@ class MQTTEventStream:
                 await self._session.close()
             raise
 
+        # The handshake reads are bounded (see _read_packet), and a socket
+        # whose handshake fails for any reason is closed here: the caller
+        # holds the coordinator's reconnect lock across connect(), so a
+        # handshake that could wait forever froze setup or the health tick
+        # for good (review I4).
+        try:
+            topics = await self._handshake()
+        except BaseException:
+            await self._ws.close()
+            self._ws = None
+            if owns_session:
+                await self._session.close()
+            raise
+
+        _LOGGER.info("MQTT connected; %d topic filter(s) subscribed", len(topics))
+        self._running = True
+
+        # Start background tasks
+        self._listen_task = asyncio.create_task(self._listen_loop())
+        self._keepalive_task = asyncio.create_task(self._keepalive_loop())
+
+    async def _handshake(self) -> list[str]:
+        """CONNECT/CONNACK, then SUBSCRIBE/SUBACK. Returns the topic filters."""
+        ws = self._ws
+        if ws is None:
+            raise ConnectionError("MQTT socket gone during handshake")
         # MQTT CONNECT
         client_id = f"user_{self._user_id}_{int(asyncio.get_event_loop().time())}"
         connect_pkt = build_connect(
             client_id=client_id,
             username=self._user_id,
             password=self._token,
-            keepalive=60,
+            keepalive=KEEPALIVE_SECONDS,
         )
-        await self._ws.send_bytes(connect_pkt)
+        await ws.send_bytes(connect_pkt)
 
         # Wait for CONNACK. Read through the same byte buffer as everything
         # else — MQTT packets aren't aligned to WS frames, so the handshake
@@ -204,7 +243,6 @@ class MQTTEventStream:
         connack = await self._read_packet()
         rc = parse_connack(connack)
         if rc != 0:
-            await self._ws.close()
             if rc in CONNACK_REFUSED_CREDENTIALS:
                 raise MQTTAuthError(rc)
             raise ConnectionError(f"MQTT CONNACK failed with rc={rc}")
@@ -217,7 +255,7 @@ class MQTTEventStream:
         # delivers their motion/battery/signal events.
         topics = build_subscribe_topics(self._x_cloud_ids, self._user_id, self._extra_topics)
         subscribe_pkt = build_subscribe(packet_id=1, topics=topics)
-        await self._ws.send_bytes(subscribe_pkt)
+        await ws.send_bytes(subscribe_pkt)
 
         # Read until the SUBACK, dispatching any PUBLISH that races ahead of
         # it (and leaving anything coalesced *after* it in the buffer for the
@@ -252,12 +290,7 @@ class MQTTEventStream:
                 len(codes),
             )
 
-        _LOGGER.info("MQTT connected; %d topic filter(s) subscribed", len(topics))
-        self._running = True
-
-        # Start background tasks
-        self._listen_task = asyncio.create_task(self._listen_loop())
-        self._keepalive_task = asyncio.create_task(self._keepalive_loop())
+        return topics
 
     async def disconnect(self) -> None:
         """Gracefully disconnect."""
@@ -272,16 +305,26 @@ class MQTTEventStream:
             self._listen_task = None
 
         if self._ws and not self._ws.closed:
-            await self._ws.send_bytes(build_disconnect())
+            try:
+                await self._ws.send_bytes(build_disconnect())
+            except ConnectionError:
+                # The peer dropped the transport and the listen loop has not
+                # noticed yet: aiohttp refuses to write to a closing socket.
+                # DISCONNECT is a courtesy to a broker that is already gone;
+                # failing it used to fail the whole unload (review P3).
+                _LOGGER.debug("MQTT socket already closing; DISCONNECT not sent")
             await self._ws.close()
-            self._ws = None
+        self._ws = None
 
     async def _read_packet(self) -> bytes:
         """Return the next complete MQTT packet, buffering across WS frames.
 
         Used during the connect handshake so CONNACK/SUBACK reads don't
         assume one packet per frame and don't discard coalesced trailing
-        bytes (issue #13). Raises ConnectionError if the socket closes first.
+        bytes (issue #13). Raises ConnectionError if the socket closes first,
+        or stays silent past RECEIVE_TIMEOUT: aiohttp's websocket has no
+        receive timeout of its own, and a path that died after SUBSCRIBE was
+        acknowledged at the TCP level would otherwise never answer.
         """
         while True:
             packet, rest = take_packet(bytes(self._rx_buffer))
@@ -290,7 +333,12 @@ class MQTTEventStream:
                 return packet
             if self._ws is None:
                 raise ConnectionError("MQTT socket gone during handshake")
-            msg = await self._ws.receive()
+            try:
+                msg = await asyncio.wait_for(self._ws.receive(), timeout=RECEIVE_TIMEOUT)
+            except TimeoutError as err:
+                raise ConnectionError(
+                    f"MQTT broker silent for {RECEIVE_TIMEOUT:.0f}s during handshake"
+                ) from err
             if msg.type == aiohttp.WSMsgType.BINARY:
                 self._rx_buffer += msg.data
             elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
@@ -304,34 +352,49 @@ class MQTTEventStream:
             await self._dispatch_packet(packet)
 
     async def _listen_loop(self) -> None:
-        """Read MQTT packets and dispatch PUBLISH messages."""
-        # The handshake may have left packets in the buffer (e.g. a PUBLISH
-        # coalesced into the SUBACK frame); flush them before blocking.
-        await self._drain_buffer()
-        while self._running and self._ws and not self._ws.closed:
-            try:
-                msg = await asyncio.wait_for(self._ws.receive(), timeout=90)
-            except TimeoutError:
-                _LOGGER.warning("MQTT receive timeout")
-                break
-            except asyncio.CancelledError:
-                return
+        """Read MQTT packets and dispatch PUBLISH messages.
 
-            if msg.type == aiohttp.WSMsgType.BINARY:
-                # A single WS frame may hold several MQTT packets, or only
-                # part of one. Buffer, then dispatch every complete packet
-                # and keep the trailing partial for the next frame.
-                self._rx_buffer += msg.data
-                await self._drain_buffer()
+        However the loop ends (the broker closed, the socket went silent, or
+        something failed in it) the stream is torn down and the disconnect
+        callback runs. An exception used to end the task silently, leaving
+        the owner holding a stream that looked connected, with the keepalive
+        still pinging so the broker kept the socket open: deaf until a
+        reload (review P2). Only a cancellation, which is disconnect() at
+        work, ends it without the callback.
+        """
+        try:
+            # The handshake may have left packets in the buffer (e.g. a
+            # PUBLISH coalesced into the SUBACK frame); flush them first.
+            await self._drain_buffer()
+            while self._running and self._ws and not self._ws.closed:
+                try:
+                    msg = await asyncio.wait_for(self._ws.receive(), timeout=RECEIVE_TIMEOUT)
+                except TimeoutError:
+                    _LOGGER.warning("MQTT receive timeout")
+                    break
 
-            elif msg.type in (
-                aiohttp.WSMsgType.CLOSED,
-                aiohttp.WSMsgType.ERROR,
-            ):
-                _LOGGER.warning("MQTT WebSocket closed/error")
-                break
+                if msg.type == aiohttp.WSMsgType.BINARY:
+                    # A single WS frame may hold several MQTT packets, or
+                    # only part of one. Buffer, then dispatch every complete
+                    # packet and keep the trailing partial for the next frame.
+                    self._rx_buffer += msg.data
+                    await self._drain_buffer()
+
+                elif msg.type in (
+                    aiohttp.WSMsgType.CLOSED,
+                    aiohttp.WSMsgType.ERROR,
+                ):
+                    _LOGGER.warning("MQTT WebSocket closed/error")
+                    break
+        except Exception:
+            _LOGGER.exception("MQTT listen loop failed; dropping the connection")
 
         self._running = False
+        if self._keepalive_task:
+            self._keepalive_task.cancel()
+            self._keepalive_task = None
+        if self._ws and not self._ws.closed:
+            await self._ws.close()
         if self._on_disconnect:
             result = self._on_disconnect()
             if asyncio.iscoroutine(result):
@@ -342,7 +405,14 @@ class MQTTEventStream:
         pkt_type = parse_packet_type(data)
 
         if pkt_type == PUBLISH:
-            parsed = parse_publish(data)
+            try:
+                parsed = parse_publish(data)
+            except (struct.error, UnicodeDecodeError) as err:
+                # The packet is framed by its remaining length, so one with a
+                # truncated topic or a topic that is not UTF-8 is dropped on
+                # its own; the packets around it are intact.
+                _LOGGER.warning("Malformed MQTT PUBLISH (%d bytes) dropped: %s", len(data), err)
+                return
             # Every inbound topic, before routing — the ground truth for
             # diagnosing "entities never update": shows exactly which
             # resources a device actually publishes on.
@@ -389,3 +459,7 @@ class MQTTEventStream:
                     await self._ws.send_bytes(build_pingreq())
         except asyncio.CancelledError:
             return
+        except ConnectionError:
+            # The socket is closing under us; the listen loop sees the same
+            # close and reports the disconnect.
+            _LOGGER.debug("MQTT socket closing; keepalive stopped")
