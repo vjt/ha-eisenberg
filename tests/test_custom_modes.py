@@ -132,6 +132,40 @@ class TestModeEvents:
         )
         assert loc.mode_label == "Night"
 
+    async def test_motion_event_during_custom_mode_is_handled(self) -> None:
+        """A motion event names the running mode the way modeChange does: by key.
+
+        It used to be validated against the three standard modes, so while a
+        custom mode was active every motion event failed to parse and was
+        dropped: no detection sensor, no `eisenberg_media` event.
+        """
+        loc = _location()
+        loc.set_mode("custom", {GW: UUID})
+        coord = _coord(loc)
+        fired: list[dict[str, Any]] = []
+        coord.hass = SimpleNamespace(  # type: ignore[assignment]
+            bus=SimpleNamespace(async_fire=lambda _type, data: fired.append(data))  # type: ignore[misc]
+        )
+        coord.entry = SimpleNamespace(options={})  # type: ignore[assignment]
+        coord.motion_events = {}
+        await coord._handle_feed(
+            "u/USER/in/feed/live",
+            {
+                "resource": "feedNotification",
+                "type": "motion",
+                "deviceId": GW,
+                "locationId": LOC,
+                "activeMode": UUID,
+                "objCategory": "Person",
+                "objCategories": ["Person"],
+                "utcCreatedDate": 1792647689593,
+                "action": "new",
+            },
+        )
+        assert coord.motion_events[GW].obj_categories == ["Person"]
+        assert coord.motion_events[GW].active_mode == UUID
+        assert [e["category"] for e in fired] == ["Person"]
+
     async def test_custom_modes_update_refreshes_labels(self) -> None:
         loc = _location()
         coord = _coord(loc)

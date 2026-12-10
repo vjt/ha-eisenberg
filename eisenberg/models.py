@@ -197,7 +197,10 @@ class MotionEvent(BaseModel):
     thumbnail_url: str | None = Field(None, alias="thumbnailUrl")
     content_type: str | None = Field(None, alias="contentType")
     media_meta: MediaMeta | None = Field(None, alias="mediaMeta")
-    active_mode: ArloMode | None = Field(None, alias="activeMode")
+    # A standard mode, or one gateway's custom mode key, as on the modeChange
+    # event from the same feed (#39). Typed as the three standard modes, a
+    # custom mode made every motion event fail to parse and get dropped.
+    active_mode: str | None = Field(None, alias="activeMode")
     utc_created_date: int = Field(alias="utcCreatedDate")
     date: str | None = None
     time_zone: str | None = Field(None, alias="timeZone")
