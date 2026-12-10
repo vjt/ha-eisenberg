@@ -35,7 +35,13 @@ import pytest
 from homeassistant.exceptions import ConfigEntryAuthFailed
 
 from custom_components.eisenberg.coordinator import EisenbergCoordinator
-from eisenberg import AuthenticationError, MfaRequired, RateLimitedError, SessionExpiredError
+from eisenberg import (
+    AuthenticationError,
+    AuthServiceError,
+    MfaRequired,
+    RateLimitedError,
+    SessionExpiredError,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -83,8 +89,11 @@ class TestAuthFailureReachesTheUser:
             AuthenticationError("Trusted startAuth failed: 9303"),
             MfaRequired(factors=[]),
             RateLimitedError("Too many requests"),
+            # No verdict, but no working token left either: one more login per
+            # call that comes along is the #35 lockout all over again.
+            AuthServiceError("Auth failed: 500 9999 oops"),
         ],
-        ids=["startauth-9303", "mfa-required", "rate-limited"],
+        ids=["startauth-9303", "mfa-required", "rate-limited", "auth-service-error"],
     )
     async def test_a_dead_session_starts_a_reauth_flow(self, error: BaseException) -> None:
         """Whatever the caller, the user has to be told the account needs them."""

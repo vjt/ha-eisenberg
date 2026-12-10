@@ -30,6 +30,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from eisenberg import (
     EVENT_STREAM_URL,
     AuthenticationError,
+    AuthServiceError,
     DeviceInfo,
     EisenbergClient,
     MfaRequired,
@@ -37,7 +38,6 @@ from eisenberg import (
     RateLimitedError,
     SessionExpiredError,
     SSEEventStream,
-    TransientAPIError,
 )
 from eisenberg.models import (
     CUSTOM_MODE,
@@ -62,6 +62,7 @@ from eisenberg.mqtt import EventHandler, TopicRouter, topic_matches
 from eisenberg.redact import loggable
 
 from .const import (
+    ARLO_UNREACHABLE,
     CONF_DEVICE_ID,
     CONF_MEDIA_DIR,
     CONF_MEDIA_RETENTION_DAYS,
@@ -487,8 +488,11 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             try:
                 await self._login_silent()
-            except (AuthenticationError, RateLimitedError) as err:
+            except (AuthenticationError, AuthServiceError, RateLimitedError) as err:
                 # MfaRequired is an AuthenticationError, so it lands here too.
+                # AuthServiceError is no verdict, but there is no working token
+                # left either, and a login that keeps failing must not be
+                # retried by every call that comes along (#35).
                 self._mark_auth_dead(op_name, err)
                 raise ConfigEntryAuthFailed(str(err)) from err
             return await op()
@@ -832,6 +836,10 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._http_session = aiohttp.ClientSession(cookie_jar=cookie_jar)
         self.client.set_http_session(self._http_session)
 
+        # Anything but a verdict on the credentials must end in
+        # ConfigEntryNotReady: HA retries that on its own backoff, while any
+        # other exception is a permanent SETUP_ERROR that only a manual reload
+        # clears. DNS that is not up yet at boot was enough to get there.
         try:
             await self._login_silent()
         except MfaRequired as err:
@@ -840,12 +848,17 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             ) from err
         except (AuthenticationError, RateLimitedError) as err:
             raise ConfigEntryAuthFailed(str(err)) from err
-        except TransientAPIError as err:
-            # Arlo's edge blocked us rather than answering. The credentials
-            # are untested, so this is not a reauth — ask HA to retry setup.
-            raise ConfigEntryNotReady(str(err)) from err
+        except ARLO_UNREACHABLE as err:
+            # Arlo was not reached, or answered without a verdict. The
+            # credentials are untested, so this is not a reauth.
+            raise ConfigEntryNotReady(f"Arlo login failed: {err!r}") from err
 
-        self._devices = await self.client.get_devices()
+        try:
+            self._devices = await self.client.get_devices()
+        except (*ARLO_UNREACHABLE, SessionExpiredError) as err:
+            # A token rejected seconds after it was issued is Arlo's
+            # problem, not the credentials': the next attempt logs in anew.
+            raise ConfigEntryNotReady(f"Arlo device discovery failed: {err!r}") from err
 
         # Collect every distinct xCloudId — accounts with cameras on
         # multiple base stations need a subscription per base or events
@@ -1923,8 +1936,17 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 raise ConfigEntryAuthFailed(
                     "Trust cookie expired — re-authenticate to continue"
                 ) from err
-            except (AuthenticationError, RateLimitedError) as err:
+            except AuthenticationError as err:
                 raise ConfigEntryAuthFailed(str(err)) from err
+            except RateLimitedError:
+                # Not a verdict on the credentials either, and a reauth would
+                # stop this tick for good (HA schedules no refresh after
+                # ConfigEntryAuthFailed). The token is still good for a while;
+                # the next try is a whole health interval away.
+                _LOGGER.warning(
+                    "Arlo is rate-limiting logins; keeping the current token "
+                    "and retrying at the next health check"
+                )
             except Exception:
                 # Arlo never answered: a WAF block page, a timeout, a 5xx, a
                 # body in a shape we do not model. None of that is a verdict

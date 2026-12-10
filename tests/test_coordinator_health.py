@@ -41,6 +41,7 @@ from homeassistant.exceptions import ConfigEntryAuthFailed
 from custom_components.eisenberg.coordinator import EisenbergCoordinator
 from eisenberg import (
     AuthenticationError,
+    AuthServiceError,
     DeviceInfo,
     MfaRequired,
     RateLimitedError,
@@ -159,10 +160,24 @@ class TestRefreshFailureDoesNotStarveReconnect:
             aiohttp.ClientError("connection reset"),
             TimeoutError(),
             KeyError("meta"),
+            AuthServiceError("Auth failed: 500 9999 oops"),
+            RateLimitedError("Arlo is rate-limiting requests."),
         ],
-        ids=["waf-block-page", "client-error", "timeout", "unexpected-shape"],
+        ids=[
+            "waf-block-page",
+            "client-error",
+            "timeout",
+            "unexpected-shape",
+            "auth-service-error",
+            "rate-limited",
+        ],
     )
     async def test_tick_still_reconnects_mqtt(self, error: BaseException) -> None:
+        """None of these is a verdict on the credentials, so none is a reauth:
+        HA schedules no further refresh after ConfigEntryAuthFailed, and token
+        refresh, reconnect and hub renewal would all stop until the user acts.
+        A rate limit in particular must be waited out, not answered with a
+        login form."""
         client = _FakeClient(refresh_error=error)
         coord = _coordinator(client)
         calls = _record_ensure_mqtt(coord)
@@ -206,9 +221,8 @@ class TestTerminalAuthFailuresStillSurface:
         [
             MfaRequired(factors=[]),
             AuthenticationError("Auth failed: bad credentials"),
-            RateLimitedError("Arlo is rate-limiting requests."),
         ],
-        ids=["mfa-required", "auth-failed", "rate-limited"],
+        ids=["mfa-required", "auth-failed"],
     )
     async def test_raises_config_entry_auth_failed(self, error: BaseException) -> None:
         coord = _coordinator(_FakeClient(refresh_error=error))

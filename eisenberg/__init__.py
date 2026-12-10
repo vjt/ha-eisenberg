@@ -4,6 +4,7 @@ from .client import EVENT_STREAM_URL, EisenbergClient
 from .exceptions import (
     APIError,
     AuthenticationError,
+    AuthServiceError,
     EisenbergError,
     MfaRequired,
     MQTTConnectionError,
@@ -36,6 +37,7 @@ __all__ = [
     "APIError",
     "ActiveMode",
     "ArloMode",
+    "AuthServiceError",
     "AuthenticationError",
     "Connectivity",
     "DeviceInfo",

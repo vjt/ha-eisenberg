@@ -1,5 +1,9 @@
 """Constants for the Eisenberg integration."""
 
+import aiohttp
+
+from eisenberg import APIError, AuthServiceError, TransientAPIError
+
 DOMAIN = "eisenberg"
 
 CONF_DEVICE_ID = "device_id"
@@ -32,3 +36,16 @@ DEFAULT_MEDIA_RETENTION_DAYS = 14
 DEFAULT_FFMPEG_STREAM = False
 
 EVENT_MEDIA = "eisenberg_media"
+
+# What a login, the device discovery or a config-flow step can fail with when
+# Arlo could not be reached or answered without a verdict on the credentials:
+# DNS not up yet at boot, a dropped connection, a timeout, the WAF block page
+# (#32), an Arlo-side error. Each of these is retried; none of them is a
+# reason to ask the user to re-authenticate.
+ARLO_UNREACHABLE: tuple[type[Exception], ...] = (
+    TransientAPIError,
+    AuthServiceError,
+    APIError,
+    aiohttp.ClientError,
+    TimeoutError,
+)
