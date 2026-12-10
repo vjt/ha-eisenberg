@@ -15,6 +15,7 @@ from typing import Any
 
 import aiohttp
 
+from .exceptions import MQTTAuthError
 from .models import SubscribeOutcome, TopicResult
 from .mqtt_codec import (
     build_connect,
@@ -40,6 +41,11 @@ PINGRESP = 13
 
 # SUBACK return code signalling the broker refused a topic filter.
 SUBACK_FAILURE = 0x80
+
+# CONNACK return codes refusing the credentials (MQTT 3.1.1, 3.2.2.3):
+# 4 = bad user name or password, 5 = not authorized. The password is the
+# Arlo token, so both mean the session is no longer valid.
+CONNACK_REFUSED_CREDENTIALS = frozenset({4, 5})
 
 # Handler type: async callback(topic, payload_dict)
 EventHandler = Callable[[str, dict[str, Any]], Any]
@@ -199,6 +205,8 @@ class MQTTEventStream:
         rc = parse_connack(connack)
         if rc != 0:
             await self._ws.close()
+            if rc in CONNACK_REFUSED_CREDENTIALS:
+                raise MQTTAuthError(rc)
             raise ConnectionError(f"MQTT CONNACK failed with rc={rc}")
 
         # SUBSCRIBE — one wildcard per unique xCloudId (accounts with

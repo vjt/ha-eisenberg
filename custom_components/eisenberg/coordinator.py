@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import time
 from datetime import datetime, timedelta
@@ -34,6 +35,7 @@ from eisenberg import (
     DeviceInfo,
     EisenbergClient,
     MfaRequired,
+    MQTTAuthError,
     MQTTEventStream,
     RateLimitedError,
     SessionExpiredError,
@@ -188,6 +190,9 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # not recover it. Blocks further Arlo calls until a login succeeds, so
         # a dead session cannot be retried into a rate-limit lockout (#35).
         self._auth_is_dead = False
+        # The silent login in flight, if any. Every path that needs a new
+        # token awaits this one instead of starting its own (review P6).
+        self._login_task: asyncio.Task[None] | None = None
 
         # Entity state — updated by MQTT handlers.
         self.device_states: dict[str, DeviceState] = {}
@@ -293,6 +298,50 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._auth_is_dead = False
         _LOGGER.info("Silent login complete; mqtt_url=%s", self.client.mqtt_url)
         await self._save_cookies()
+
+    async def _login_shared(self) -> None:
+        """Silent login, at most one at a time; latecomers share its outcome.
+
+        Three cameras opened right after Arlo killed the session used to get
+        three 2015s and run three full logins side by side, with the health
+        tick's refresh possibly a fourth: the login burst #35 warns about.
+        """
+        task = self._login_task
+        if task is None or task.done():
+            task = asyncio.get_running_loop().create_task(self._login_silent())
+            # Retrieve the outcome even if every waiter was cancelled, so a
+            # failure is not reported again as "never retrieved".
+            task.add_done_callback(lambda t: t.cancelled() or t.exception())
+            self._login_task = task
+        await asyncio.shield(task)
+
+    async def _recover_session(self, op_name: str, rejected_token: str | None) -> None:
+        """Replace a token Arlo has rejected, or give up and ask the user.
+
+        `rejected_token` is the token the failed call presented. If another
+        path has replaced it since, there is nothing to do but retry. The
+        relogin is shared with every other caller (see _login_shared).
+
+        When it fails, the session is dead and only the user can revive it,
+        so the reauth flow is started and ConfigEntryAuthFailed raised. Other
+        failures (Arlo not reached) propagate untouched: no verdict, no
+        reauth.
+        """
+        if self._auth_is_dead:
+            raise ConfigEntryAuthFailed("Arlo rejected this session; re-authenticate to continue")
+        if self.client.token != rejected_token:
+            _LOGGER.debug("Token already replaced since %s was rejected; retrying", op_name)
+            return
+        _LOGGER.warning("Arlo rejected token during %s — re-logging in", op_name)
+        try:
+            await self._login_shared()
+        except (AuthenticationError, AuthServiceError, RateLimitedError) as err:
+            # MfaRequired is an AuthenticationError, so it lands here too.
+            # AuthServiceError is no verdict, but there is no working token
+            # left either, and a login that keeps failing must not be
+            # retried by every call that comes along (#35).
+            self._mark_auth_dead(op_name, err)
+            raise ConfigEntryAuthFailed(str(err)) from err
 
     async def _seed_image_cache_from_disk(self) -> None:
         """Load the newest archived JPEG per device into image_bytes.
@@ -457,7 +506,11 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         We surface that as SessionExpiredError from the client, catch it
         here, force a silent relogin via the trust cookie, and retry the
-        same call once.
+        same call once. Background work (the base-station ping, the device
+        refresh) goes through here too: a token killed server-side used to
+        stay dead until the token's age alone triggered the next login, up to
+        90 minutes later, with every hub shown unreachable meanwhile (review
+        I3).
 
         When the relogin fails too, the session is dead and only the user can
         revive it, so the reauth flow is started from here. The previous
@@ -479,22 +532,11 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         if self._auth_is_dead:
             raise ConfigEntryAuthFailed("Arlo rejected this session; re-authenticate to continue")
+        token = self.client.token
         try:
             return await op()
         except SessionExpiredError:
-            _LOGGER.warning(
-                "Arlo rejected token during %s — re-logging in and retrying once",
-                op_name,
-            )
-            try:
-                await self._login_silent()
-            except (AuthenticationError, AuthServiceError, RateLimitedError) as err:
-                # MfaRequired is an AuthenticationError, so it lands here too.
-                # AuthServiceError is no verdict, but there is no working token
-                # left either, and a login that keeps failing must not be
-                # retried by every call that comes along (#35).
-                self._mark_auth_dead(op_name, err)
-                raise ConfigEntryAuthFailed(str(err)) from err
+            await self._recover_session(op_name, token)
             return await op()
 
     def _mark_auth_dead(self, op_name: str, err: Exception) -> None:
@@ -703,10 +745,22 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 headers_factory=self.client.event_stream_headers,
                 http_session=self._http_session,
                 on_event=self._handle_sse_event,
+                on_logout=self._handle_sse_logout,
                 backoff=SSE_RECONNECT_BACKOFF,
                 read_timeout=SSE_READ_TIMEOUT,
             )
             self._sse.start()
+
+    async def _handle_sse_logout(self) -> None:
+        """Arlo logged the SSE stream out; check the token before it reconnects.
+
+        A logout follows our own token refresh, or a login elsewhere that
+        killed the token. The stream would reconnect with a dead token and be
+        refused on every retry. Re-reading the device list answers 2015 on a
+        dead token, which re-logs in (review I3); on a live one it is a plain
+        read.
+        """
+        await self._refresh_device_properties()
 
     async def _handle_sse_event(self, payload: dict[str, Any]) -> None:
         """Route one SSE frame through the MQTT handlers, if it fills a gap.
@@ -1486,8 +1540,13 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         re-reads it on a timer for exactly this reason (`_refresh_devices`),
         noting that newer devices carry state here and older ones do not.
         """
+        if self._auth_is_dead:
+            return
         try:
-            devices = await self.client.get_devices()
+            devices = await self.call_with_session_retry("get_devices", self.client.get_devices)
+        except ConfigEntryAuthFailed:
+            # The user has been asked to re-authenticate; nothing to read.
+            return
         except Exception:
             _LOGGER.warning("Could not re-read the device list", exc_info=True)
             return
@@ -1608,7 +1667,10 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # Nothing will answer, so don't bother asking.
                 continue
             try:
-                await self.client.request_device_states(base_id)
+                await self.call_with_session_retry(
+                    "request_device_states",
+                    functools.partial(self.client.request_device_states, base_id),
+                )
                 _LOGGER.debug("Requested device states from base station %s", base_id)
             except Exception:
                 _LOGGER.warning(
@@ -1642,7 +1704,12 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         Registration only: the device-state pull stays on the health tick,
         since battery and signal change slowly and it is the registration
         that lapses.
+
+        Skipped while the session is known dead: the user has been asked to
+        re-authenticate, and a minute-by-minute call would only fail.
         """
+        if self._auth_is_dead:
+            return
         for device in self._devices:
             if device.is_base_station:
                 await self._register_with_base(device.device_id)
@@ -1653,9 +1720,20 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         The outcome is the base's connectivity: a reply means the hub is
         reachable. A refusal warns once, when the base goes unavailable, not
         on every one-minute ping that follows.
+
+        A rejected token is not the hub's doing. It is re-logged once (see
+        call_with_session_retry), and if the session cannot be recovered the
+        hub keeps the state it had: showing every hub unreachable because Arlo
+        killed the session is what review I3 found.
         """
         try:
-            await self.client.register_event_subscription(base_id)
+            await self.call_with_session_retry(
+                "register_event_subscription",
+                functools.partial(self.client.register_event_subscription, base_id),
+            )
+        except (ConfigEntryAuthFailed, SessionExpiredError) as err:
+            _LOGGER.debug("Not registered with base station %s: %s", base_id, err)
+            return False
         except Exception:
             if self.basestation_connection.get(base_id) == "unavailable":
                 _LOGGER.debug(
@@ -1762,9 +1840,10 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         caller that finds the stream already alive gets True and no side
         effects.
 
-        A failed connect clears the handle again — a half-built stream left
-        in place would make every later caller believe MQTT was connected
-        while no packet ever arrived.
+        A broker that refuses the token (CONNACK 4/5) is Arlo saying what a
+        2015 says on REST, so the token is replaced once, as for any other
+        call, and the connect tried again. Every backoff attempt used to
+        present the dead token again (review I3).
         """
         async with self._mqtt_lock:
             if self._mqtt is not None:
@@ -1777,29 +1856,65 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             ):
                 return False
 
-            _LOGGER.info("Connecting MQTT")
-            self._mqtt = MQTTEventStream(
-                mqtt_url=self.client.mqtt_url,
-                user_id=self.client.user_id,
-                token=self.client.token,
-                x_cloud_ids=x_cloud_ids,
-                extra_topics=self._mqtt_extra_topics(),
-                http_session=self._http_session,
-            )
-            self._register_mqtt_handlers()
+            token = self.client.token
             try:
-                await self._mqtt.connect()
-            except Exception:
-                _LOGGER.exception("MQTT connect failed")
-                self._mqtt = None
+                return await self._connect_mqtt(x_cloud_ids)
+            except MQTTAuthError as err:
+                _LOGGER.warning("%s", err)
+            try:
+                await self._recover_session("mqtt_connect", token)
+            except ConfigEntryAuthFailed:
                 return False
-            self._log_subscribe_outcome()
-            try:
-                await self._sync_sse()
             except Exception:
-                # The supplement is best-effort; MQTT is up and stays up.
-                _LOGGER.warning("Could not set up the SSE supplement", exc_info=True)
-            return True
+                # Not reached, or an answer we do not model: no verdict, and
+                # the health tick must go on to its other steps (#32). The
+                # next attempt tries again.
+                _LOGGER.warning("MQTT re-login failed; will retry", exc_info=True)
+                return False
+            try:
+                return await self._connect_mqtt(x_cloud_ids)
+            except MQTTAuthError as err:
+                _LOGGER.error("%s, with a token from a fresh login", err)
+                return False
+
+    async def _connect_mqtt(self, x_cloud_ids: list[str]) -> bool:
+        """Build one stream and connect it. Caller holds _mqtt_lock.
+
+        A failed connect clears the handle again — a half-built stream left
+        in place would make every later caller believe MQTT was connected
+        while no packet ever arrived. MQTTAuthError propagates, for
+        _ensure_mqtt to replace the token.
+        """
+        user_id, token, session = self.client.user_id, self.client.token, self._http_session
+        mqtt_url = self.client.mqtt_url
+        if not (user_id and token and session and mqtt_url):
+            return False
+        _LOGGER.info("Connecting MQTT")
+        self._mqtt = MQTTEventStream(
+            mqtt_url=mqtt_url,
+            user_id=user_id,
+            token=token,
+            x_cloud_ids=x_cloud_ids,
+            extra_topics=self._mqtt_extra_topics(),
+            http_session=session,
+        )
+        self._register_mqtt_handlers()
+        try:
+            await self._mqtt.connect()
+        except MQTTAuthError:
+            self._mqtt = None
+            raise
+        except Exception:
+            _LOGGER.exception("MQTT connect failed")
+            self._mqtt = None
+            return False
+        self._log_subscribe_outcome()
+        try:
+            await self._sync_sse()
+        except Exception:
+            # The supplement is best-effort; MQTT is up and stays up.
+            _LOGGER.warning("Could not set up the SSE supplement", exc_info=True)
+        return True
 
     async def _reconnect_mqtt_with_backoff(self) -> None:
         """Rebuild the dropped stream on an escalating backoff.
@@ -1931,7 +2046,7 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self.client.token_needs_refresh():
             _LOGGER.info("Refreshing auth token")
             try:
-                await self._login_silent()
+                await self._login_shared()
             except MfaRequired as err:
                 raise ConfigEntryAuthFailed(
                     "Trust cookie expired — re-authenticate to continue"

@@ -40,7 +40,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from custom_components.eisenberg.coordinator import EisenbergCoordinator
-from eisenberg import DeviceInfo
+from eisenberg import DeviceInfo, SessionExpiredError
 
 if TYPE_CHECKING:
     import pytest
@@ -89,6 +89,7 @@ class _RecordingClient:
     """Client boundary: records what we asked each base, in order."""
 
     def __init__(self, *, fail_register: bool = False, fail_pull: bool = False) -> None:
+        self.token = "TOKEN"
         self.calls: list[str] = []
         self._fail_register = fail_register
         self._fail_pull = fail_pull
@@ -113,6 +114,8 @@ def _coordinator_with_devices(
     coord.basestation_connection = {}
     coord.data = {}
     coord._push_to_entities = lambda: None  # type: ignore[method-assign]
+    coord._auth_is_dead = False
+    coord._login_task = None
     client = client or _RecordingClient()
     coord.client = client  # type: ignore[assignment]
     return coord, client
@@ -332,6 +335,27 @@ class TestRestDevicePropertiesRefresh:
         client.fail_get_devices = True
         coord, _ = _coordinator_with_devices([_device(CAM_A, "camera", BASE)], client)
         await coord._refresh_device_properties()  # must not raise
+
+    async def test_a_token_killed_server_side_is_replaced(self) -> None:
+        """Review I3: the refresh called the client directly, so a 2015 only
+        logged "Could not re-read the device list" and nothing re-logged in."""
+        client = _FullClient([_device_with_props(CAM_A, {"batteryLevel": 64})])
+        coord, _ = _coordinator_with_devices([_device(CAM_A, "camera", BASE)], client)
+        read = client.get_devices
+
+        async def get_devices() -> list[DeviceInfo]:
+            if client.token == "DEAD":
+                raise SessionExpiredError("Invalid Token")
+            return await read()
+
+        async def _login_silent() -> None:
+            client.token = "FRESH"
+
+        client.get_devices = get_devices  # type: ignore[method-assign]
+        client.token = "DEAD"
+        coord._login_silent = _login_silent  # type: ignore[method-assign]
+        await coord._refresh_device_properties()
+        assert coord.device_states[CAM_A].battery_level == 64
 
     async def test_device_without_properties_is_skipped(self) -> None:
         coord, _ = _coordinator_with_devices(

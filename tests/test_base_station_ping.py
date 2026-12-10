@@ -25,7 +25,7 @@ from custom_components.eisenberg.coordinator import (
     BASE_STATION_PING_INTERVAL,
     EisenbergCoordinator,
 )
-from eisenberg import DeviceInfo
+from eisenberg import DeviceInfo, MfaRequired, SessionExpiredError
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -59,6 +59,7 @@ class _Client:
     """Client boundary: records what each base was asked, can refuse."""
 
     def __init__(self) -> None:
+        self.token = "TOKEN"
         self.calls: list[str] = []
         self.refuse: set[str] = set()
 
@@ -87,6 +88,8 @@ def _coordinator(devices: list[DeviceInfo]) -> tuple[Any, _Client, _Entry]:
     coord.data = {}
     coord._push_to_entities = lambda: None  # type: ignore[method-assign]
     coord.hass = SimpleNamespace()  # type: ignore[assignment]
+    coord._auth_is_dead = False
+    coord._login_task = None
     client = _Client()
     coord.client = client  # type: ignore[assignment]
     entry = _Entry()
@@ -185,3 +188,62 @@ class TestPingTimer:
         coord._start_base_station_ping()
         assert scheduled == []
         assert entry.on_unload == []
+
+
+class TestPingAfterArloKilledTheSession:
+    """Review I3: a 2015 on the ping marked the hub unreachable.
+
+    Arlo invalidates a session server-side when the user logs in elsewhere.
+    The ping called the client directly, so nothing re-logged in: the hub
+    went "unavailable", every camera behind it showed its base disconnected,
+    and the registration lapsed, until the token's age alone triggered a
+    login up to 90 minutes later.
+    """
+
+    def _killed(self) -> tuple[Any, _Client, list[int]]:
+        coord, client, _ = _coordinator(_hub_account())
+        logins: list[int] = []
+
+        original = client.register_event_subscription
+
+        async def register(base_id: str) -> None:
+            if client.token == "DEAD":
+                client.calls.append(f"rejected:{base_id}")
+                raise SessionExpiredError("Invalid Token")
+            await original(base_id)
+
+        client.register_event_subscription = register  # type: ignore[method-assign]
+        client.token = "DEAD"
+
+        async def _login_silent() -> None:
+            logins.append(1)
+            client.token = "FRESH"
+
+        coord._login_silent = _login_silent  # type: ignore[method-assign]
+        return coord, client, logins
+
+    async def test_relogs_in_and_keeps_the_hubs_available(self) -> None:
+        coord, client, logins = self._killed()
+        await coord._ping_base_stations(NOW)
+        assert logins == [1], "one login for every base, not one each"
+        assert coord.basestation_connection == {BASE: "available", OTHER_BASE: "available"}
+        assert f"register:{BASE}" in client.calls
+        assert f"register:{OTHER_BASE}" in client.calls
+
+    async def test_a_dead_session_leaves_the_hubs_alone(self) -> None:
+        coord, _, _ = self._killed()
+        coord.basestation_connection = {BASE: "available"}
+
+        async def _login_silent() -> None:
+            raise MfaRequired(factors=[])
+
+        coord._login_silent = _login_silent  # type: ignore[method-assign]
+        coord.entry.async_start_reauth = lambda hass: None  # type: ignore[attr-defined]
+        await coord._ping_base_stations(NOW)
+        assert coord.basestation_connection == {BASE: "available"}
+
+    async def test_no_ping_while_the_user_is_asked_to_reauthenticate(self) -> None:
+        coord, client, _ = _coordinator(_hub_account())
+        coord._auth_is_dead = True
+        await coord._ping_base_stations(NOW)
+        assert client.calls == []
