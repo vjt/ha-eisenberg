@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- **Motion events were dropped while a custom mode was active.** A motion
+  notification names the running mode the same way the mode-change
+  notification does, as the custom mode's key, but it was checked against
+  the three standard modes only. It failed to parse, so the Person, Vehicle
+  and Animal sensors never fired, no clip or thumbnail was archived and no
+  `eisenberg_media` event was sent for as long as the custom mode ran.
+
 ## 0.9.3 — 2026-11-20
 
 ### Fixed
