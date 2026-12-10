@@ -43,6 +43,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Concurrent requests share one re-login.** Opening several cameras right
   after a session was killed started one full login per camera, the burst
   of logins that can get an account rate-limited.
+- **Entities go unavailable when the event stream is down for good, and
+  catch up when it comes back.** A broker that stayed unreachable after the
+  quick reconnect attempts left every entity "available" with frozen state,
+  which for a camera reads as "all quiet". Entities now turn unavailable
+  once those attempts are spent, and while a health check cannot reconnect.
+  After any reconnect the security mode, the base-station state and the
+  device properties are read again, so a mode changed in the Arlo app
+  during the gap no longer stays wrong in the mode select until the next
+  change.
+- **A stalled MQTT handshake no longer freezes the integration.** The
+  connect waited forever for the broker's answer. A connection that died
+  mid-handshake hung setup, or stopped the health check and every later
+  reconnect for good. The broker now gets 90 seconds, the same limit as
+  for a connected stream.
+- **The event stream no longer dies silently.** An unexpected error while
+  reading it ended the reader without a word, and the integration stayed
+  deaf until reloaded. It now reconnects, and a single malformed message is
+  dropped on its own.
+- **Unloading no longer fails on a connection the broker already dropped**,
+  and every teardown step runs even if one fails, so the HTTP session is
+  always closed.
 
 ## 0.9.3 — 2026-11-20
 
