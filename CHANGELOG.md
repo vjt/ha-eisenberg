@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- **Battery and signal no longer show "unknown" for up to 30 minutes after a
+  start.** A camera behind a base station gets both from the hub's devices
+  reply, which arrives during setup, before the entities exist; they only
+  read it at the next update, often the next health check. Battery, Signal
+  strength, Base station connectivity, Siren and Spotlight now start from
+  what the integration already knows.
+
 ## 0.9.4 — 2026-12-10
 
 ### Fixed

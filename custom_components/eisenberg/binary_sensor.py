@@ -278,9 +278,18 @@ class BasestationConnectivity(CoordinatorEntity[EisenbergCoordinator], BinarySen
         self._attr_device_info = {
             "identifiers": {("eisenberg", device.device_id)},
         }
+        # The coordinator may already hold a report: the base station answers
+        # its startup devices request before the platforms set up entities,
+        # and with nothing else arriving the first update could be the next
+        # health check, up to 30 minutes later.
+        self._apply_coordinator_state()
 
     @callback
     def _handle_coordinator_update(self) -> None:
+        self._apply_coordinator_state()
+        self.async_write_ha_state()
+
+    def _apply_coordinator_state(self) -> None:
         # Connectivity is stored under the base station's gateway id (the
         # heartbeat `from` field == this camera's parentId). Resolve by
         # parent; base-less cameras have no parentId and publish under their
@@ -289,4 +298,3 @@ class BasestationConnectivity(CoordinatorEntity[EisenbergCoordinator], BinarySen
         state = self.coordinator.basestation_connection.get(key)
         if state is not None:
             self._attr_is_on = state == "available"
-        self.async_write_ha_state()

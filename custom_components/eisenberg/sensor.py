@@ -71,13 +71,21 @@ class BatterySensor(CoordinatorEntity[EisenbergCoordinator], SensorEntity):
         battery = props.get("batteryLevel")
         if isinstance(battery, int):
             self._attr_native_value = battery
+        # The coordinator may already hold a report: the base station answers
+        # its startup devices request before the platforms set up entities,
+        # and with nothing else arriving the first update could be the next
+        # health check, up to 30 minutes later.
+        self._apply_coordinator_state()
+
+    def _apply_coordinator_state(self) -> None:
+        state = self.coordinator.device_states.get(self._device.device_id)
+        if state and state.battery_level is not None:
+            self._attr_native_value = state.battery_level
 
     @callback
     def _handle_coordinator_update(self) -> None:
         """Update battery level from coordinator state."""
-        state = self.coordinator.device_states.get(self._device.device_id)
-        if state and state.battery_level is not None:
-            self._attr_native_value = state.battery_level
+        self._apply_coordinator_state()
         self.async_write_ha_state()
 
 
@@ -107,11 +115,19 @@ class SignalStrengthSensor(CoordinatorEntity[EisenbergCoordinator], SensorEntity
         signal = props.get("signalStrength")
         if isinstance(signal, int):
             self._attr_native_value = signal
+        # The coordinator may already hold a report: the base station answers
+        # its startup devices request before the platforms set up entities,
+        # and with nothing else arriving the first update could be the next
+        # health check, up to 30 minutes later.
+        self._apply_coordinator_state()
+
+    def _apply_coordinator_state(self) -> None:
+        state = self.coordinator.device_states.get(self._device.device_id)
+        if state and state.signal_strength is not None:
+            self._attr_native_value = state.signal_strength
 
     @callback
     def _handle_coordinator_update(self) -> None:
         """Update signal strength from coordinator state."""
-        state = self.coordinator.device_states.get(self._device.device_id)
-        if state and state.signal_strength is not None:
-            self._attr_native_value = state.signal_strength
+        self._apply_coordinator_state()
         self.async_write_ha_state()

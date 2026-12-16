@@ -56,14 +56,20 @@ class SpotlightLight(CoordinatorEntity[EisenbergCoordinator], LightEntity):
         }
         self._attr_is_on = False
         self._attr_brightness: int | None = None
+        # The startup snapshot replies carry the spotlight block, and they
+        # can arrive before this entity exists.
+        self._apply_coordinator_state()
 
-    @callback
-    def _handle_coordinator_update(self) -> None:
+    def _apply_coordinator_state(self) -> None:
         state = self.coordinator.spotlight_states.get(self._device.device_id)
         if state is not None:
             self._attr_is_on = state.enabled
             if state.intensity is not None:
                 self._attr_brightness = round(state.intensity / 100 * 255)
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        self._apply_coordinator_state()
         self.async_write_ha_state()
 
     async def async_turn_on(self, **kwargs: Any) -> None:
