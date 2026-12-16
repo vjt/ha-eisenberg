@@ -4,7 +4,7 @@
   "categories": ["security_safety.cameras"],
   "codeowners": ["@vjt"],
   "config_flow": true,
-  "dependencies": ["media_source"],
+  "dependencies": ["ffmpeg", "media_source"],
   "documentation": "https://github.com/vjt/ha-eisenberg",
   "integration_type": "hub",
   "iot_class": "cloud_push",

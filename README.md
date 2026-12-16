@@ -22,7 +22,7 @@ Seven platforms. Per camera, unless noted.
 
 | Entity | Platform | What it does |
 | --- | --- | --- |
-| Camera | `camera` | Live RTSPS stream plus a tile backed by snapshots, motion thumbnails and stream keyframes, cached to disk so it survives restarts and stays populated while disarmed |
+| Camera | `camera` | Live RTSPS stream plus a tile backed by snapshots, motion thumbnails and stream keyframes, cached to disk so it survives restarts and stays populated while disarmed. Attributes `last_image_timestamp` and `last_image_source` (`snapshot`, `motion` or `stream`) say when and how the tile's image was taken |
 | Motion | `binary_sensor` | Generic motion, from the MQTT `motionDetected` property |
 | Person / Vehicle / Animal detected | `binary_sensor` | Arlo's AI classification, one sensor per category, with a configurable reset timeout |
 | Contact | `binary_sensor` | **Per all-in-one sensor (MS1001)**: open/closed, from the sensor's own `contactState`. The sensor also gets a Battery |
@@ -195,6 +195,21 @@ while disarmed).
 
 ```yaml
 service: eisenberg.snapshot
+target:
+  entity_id: camera.front_door
+```
+
+### `eisenberg.refresh_preview`
+
+Refresh the camera tile from one frame of the live stream. Unlike a
+snapshot this works in standby too: it opens a stream session, takes a
+single frame with Home Assistant's ffmpeg and lets the session go, so the
+camera is awake for a few seconds only. During a live view the frame comes
+from the running stream. Fails after 30 seconds without a frame. Each call
+wakes a battery camera, so mind the battery when you schedule it.
+
+```yaml
+service: eisenberg.refresh_preview
 target:
   entity_id: camera.front_door
 ```

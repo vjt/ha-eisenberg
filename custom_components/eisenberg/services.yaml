@@ -9,3 +9,14 @@ snapshot:
     entity:
       integration: eisenberg
       domain: camera
+refresh_preview:
+  name: Refresh preview
+  description: >
+    Refresh the camera tile from one frame of the live stream. Works in
+    standby, where Arlo refuses snapshots: a stream session is opened, a
+    single frame is taken and the session is let go, so the camera is awake
+    for a few seconds only. Fails after 30 seconds without a frame.
+  target:
+    entity:
+      integration: eisenberg
+      domain: camera

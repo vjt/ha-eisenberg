@@ -36,7 +36,7 @@ class _RecordingCoordinator:
         self.archived: list[tuple[str, str, str, str]] = []
         self.pushes = 0
 
-        async def _cache(device_id: str, url: str) -> None:
+        async def _cache(device_id: str, url: str, *_when: object) -> None:
             self.cached.append((device_id, url))
 
         async def _archive(device_id: str, url: str, media_type: str, ext: str) -> None:
