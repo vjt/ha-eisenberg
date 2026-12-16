@@ -62,13 +62,19 @@ class SirenSwitch(CoordinatorEntity[EisenbergCoordinator], SwitchEntity):
         self._attr_device_info = {
             "identifiers": {("eisenberg", device.device_id)},
         }
+        # A siren state reported before setup would otherwise wait for the
+        # next coordinator update.
+        self._apply_coordinator_state()
+
+    def _apply_coordinator_state(self) -> None:
+        state = self.coordinator.siren_states.get(self._device.device_id)
+        if state:
+            self._attr_is_on = state.is_on
 
     @callback
     def _handle_coordinator_update(self) -> None:
         """Update siren state from coordinator."""
-        state = self.coordinator.siren_states.get(self._device.device_id)
-        if state:
-            self._attr_is_on = state.is_on
+        self._apply_coordinator_state()
         self.async_write_ha_state()
 
     async def async_turn_on(self, **kwargs: Any) -> None:

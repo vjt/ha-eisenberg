@@ -63,6 +63,8 @@ def _coord(devices: list[DeviceInfo]) -> EisenbergCoordinator:
     coord._devices = devices
     coord.device_states = {}
     coord.spotlight_states = {}
+    coord.siren_states = {}
+    coord.basestation_connection = {}
     coord.data = {}
     coord._push_to_entities = lambda: None  # type: ignore[method-assign]
     return coord
