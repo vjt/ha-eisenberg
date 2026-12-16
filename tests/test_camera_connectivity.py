@@ -16,6 +16,7 @@ from typing import Any
 from custom_components.eisenberg.binary_sensor import (
     BasestationConnectivity,
     CameraConnectivity,
+    DetectionSensor,
     MotionSensor,
     build_binary_sensors,
 )
@@ -50,6 +51,7 @@ def _coord(devices: list[DeviceInfo]) -> EisenbergCoordinator:
     coord.siren_states = {}
     coord.spotlight_states = {}
     coord.basestation_connection = {}
+    coord.motion_events = {}
     coord.data = {}
     coord.last_update_success = True
     coord._push_to_entities = lambda: None  # type: ignore[method-assign]
@@ -169,3 +171,43 @@ class TestEntities:
         assert camera.available
         coord.basestation_connection = {CAM: "unavailable"}
         assert not camera.available
+
+
+class TestAvailabilityReachesEventEntities:
+    """AI detection writes its state only on a new event of its own.
+
+    Field test: after the battery swap the camera came back and every entity
+    turned available again except Person/Vehicle/Animal detected, which kept
+    "unavailable" until their next detection.
+    """
+
+    def _detection(self, coord: EisenbergCoordinator) -> tuple[DetectionSensor, list[bool]]:
+        sensor = DetectionSensor(coord, _camera(CAM, BASE), "Person", SimpleNamespace(options={}))  # type: ignore[arg-type]
+        written: list[bool] = []
+        sensor.async_write_ha_state = lambda: written.append(sensor.available)  # type: ignore[method-assign]
+        return sensor, written
+
+    def test_coming_back_is_written(self) -> None:
+        coord = _coord([_camera(CAM, BASE)])
+        coord.basestation_connection = {CAM: "unavailable"}
+        sensor, written = self._detection(coord)
+        sensor._written_available = sensor.available
+        coord.basestation_connection = {CAM: "available"}
+        sensor._handle_coordinator_update()  # no new event: writes nothing
+        sensor._write_on_availability_change()
+        assert written == [True]
+
+    def test_going_offline_is_written(self) -> None:
+        coord = _coord([_camera(CAM, BASE)])
+        sensor, written = self._detection(coord)
+        sensor._written_available = sensor.available
+        coord.basestation_connection = {CAM: "unavailable"}
+        sensor._write_on_availability_change()
+        assert written == [False]
+
+    def test_unchanged_writes_nothing(self) -> None:
+        coord = _coord([_camera(CAM, BASE)])
+        sensor, written = self._detection(coord)
+        sensor._written_available = sensor.available
+        sensor._write_on_availability_change()
+        assert written == []
