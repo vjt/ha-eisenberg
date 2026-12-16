@@ -27,6 +27,7 @@ Seven platforms. Per camera, unless noted.
 | Person / Vehicle / Animal detected | `binary_sensor` | Arlo's AI classification, one sensor per category, with a configurable reset timeout |
 | Contact | `binary_sensor` | **Per all-in-one sensor (MS1001)**: open/closed, from the sensor's own `contactState`. The sensor also gets a Battery |
 | Base station connectivity | `binary_sensor` | Whether the hub that gateways this camera is reachable — resolved by `parentId`, so it reports the camera's *own* hub on multi-hub accounts |
+| Connectivity | `binary_sensor` | **Per camera behind a base station**: whether the camera itself is reachable, from the hub's per-device `connectionState` and Arlo's error 4017 ("Camera currently unavailable"). While it is off, the camera's other entities are unavailable instead of showing their last values |
 | Battery | `sensor` | Percentage, with the standard HA battery device class |
 | Signal strength | `sensor` | WiFi signal, in bars |
 | Siren | `switch` | On/off |

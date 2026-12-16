@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- **An offline camera looked online.** A camera behind a base station with a
+  flat battery, or out of the hub's range, kept every entity available with
+  its last values, and its only connectivity sensor, the base station's,
+  said "connected". The hub does report each camera's own
+  `connectionState` in its devices reply, and Arlo answers a request to an
+  offline camera with error 4017 ("Camera currently unavailable"). A camera
+  behind a base station now gets its own Connectivity sensor, and while Arlo
+  reports it unavailable its other entities are unavailable too.
+
 ## 0.9.4 — 2026-12-10
 
 ### Fixed

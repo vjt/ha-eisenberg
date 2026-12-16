@@ -9,11 +9,11 @@ from homeassistant.components.switch import SwitchDeviceClass, SwitchEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from eisenberg import DeviceInfo
 
 from .coordinator import EisenbergCoordinator
+from .entity import EisenbergDeviceEntity
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -42,7 +42,7 @@ def build_switches(coordinator: EisenbergCoordinator) -> list[SwitchEntity]:
     return switches
 
 
-class SirenSwitch(CoordinatorEntity[EisenbergCoordinator], SwitchEntity):
+class SirenSwitch(EisenbergDeviceEntity, SwitchEntity):
     """Siren on/off switch."""
 
     _attr_has_entity_name = True
@@ -86,7 +86,7 @@ class SirenSwitch(CoordinatorEntity[EisenbergCoordinator], SwitchEntity):
         )
 
 
-class CameraPowerSwitch(CoordinatorEntity[EisenbergCoordinator], SwitchEntity):
+class CameraPowerSwitch(EisenbergDeviceEntity, SwitchEntity):
     """Camera on/off — Arlo's privacy mode, inverted (#39)."""
 
     _attr_has_entity_name = True

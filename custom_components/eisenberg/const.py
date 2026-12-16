@@ -37,6 +37,10 @@ DEFAULT_FFMPEG_STREAM = False
 
 EVENT_MEDIA = "eisenberg_media"
 
+# Arlo's error code for a request to a camera it cannot reach, e.g. a snapshot:
+# "Cannot take snapshot. Camera currently unavailable."
+ARLO_ERROR_CAMERA_UNAVAILABLE = 4017
+
 # What a login, the device discovery or a config-flow step can fail with when
 # Arlo could not be reached or answered without a verdict on the credentials:
 # DNS not up yet at boot, a dropped connection, a timeout, the WAF block page

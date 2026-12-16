@@ -14,11 +14,11 @@ from homeassistant.const import PERCENTAGE
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.typing import StateType
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from eisenberg import DeviceInfo
 
 from .coordinator import EisenbergCoordinator
+from .entity import EisenbergDeviceEntity
 
 if TYPE_CHECKING:
     from datetime import date, datetime
@@ -45,7 +45,7 @@ def build_sensors(coordinator: EisenbergCoordinator) -> list[SensorEntity]:
     return entities
 
 
-class BatterySensor(CoordinatorEntity[EisenbergCoordinator], SensorEntity):
+class BatterySensor(EisenbergDeviceEntity, SensorEntity):
     """Battery level sensor."""
 
     _attr_has_entity_name = True
@@ -81,7 +81,7 @@ class BatterySensor(CoordinatorEntity[EisenbergCoordinator], SensorEntity):
         self.async_write_ha_state()
 
 
-class SignalStrengthSensor(CoordinatorEntity[EisenbergCoordinator], SensorEntity):
+class SignalStrengthSensor(EisenbergDeviceEntity, SensorEntity):
     """WiFi signal strength sensor."""
 
     _attr_has_entity_name = True

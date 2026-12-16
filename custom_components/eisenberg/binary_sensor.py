@@ -30,6 +30,7 @@ from .const import (
     DOORBELL_PRESS_RESET_SECONDS,
 )
 from .coordinator import EisenbergCoordinator
+from .entity import EisenbergDeviceEntity
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -47,7 +48,8 @@ async def async_setup_entry(
 def build_binary_sensors(
     coordinator: EisenbergCoordinator, entry: ConfigEntry
 ) -> list[BinarySensorEntity]:
-    """Motion, AI detection and connectivity per camera; a button press
+    """Motion, AI detection and connectivity per camera, plus the camera's own
+    connectivity when a base station gateways it; a button press
     sensor per video doorbell; a contact sensor per all-in-one sensor (MS1001)."""
     entities: list[BinarySensorEntity] = []
     for device in coordinator.cameras:
@@ -56,12 +58,14 @@ def build_binary_sensors(
         entities.append(DetectionSensor(coordinator, device, "Vehicle", entry))
         entities.append(DetectionSensor(coordinator, device, "Animal", entry))
         entities.append(BasestationConnectivity(coordinator, device))
+        if device.parent_id and device.parent_id != device.device_id:
+            entities.append(CameraConnectivity(coordinator, device))
     entities.extend(DoorbellPressSensor(coordinator, d) for d in coordinator.doorbells)
     entities.extend(ContactSensor(coordinator, d) for d in coordinator.contact_sensors)
     return entities
 
 
-class MotionSensor(CoordinatorEntity[EisenbergCoordinator], BinarySensorEntity):
+class MotionSensor(EisenbergDeviceEntity, BinarySensorEntity):
     """Motion detected binary sensor — directly from MQTT motionDetected."""
 
     _attr_has_entity_name = True
@@ -95,7 +99,7 @@ class MotionSensor(CoordinatorEntity[EisenbergCoordinator], BinarySensorEntity):
         self.async_write_ha_state()
 
 
-class DetectionSensor(CoordinatorEntity[EisenbergCoordinator], BinarySensorEntity):
+class DetectionSensor(EisenbergDeviceEntity, BinarySensorEntity):
     """AI detection binary sensor (person/vehicle/animal).
 
     Turns on when the AI classification matches, auto-resets after
@@ -166,7 +170,7 @@ class DetectionSensor(CoordinatorEntity[EisenbergCoordinator], BinarySensorEntit
         self._reset_task = self.hass.async_create_task(_reset())
 
 
-class DoorbellPressSensor(CoordinatorEntity[EisenbergCoordinator], BinarySensorEntity):
+class DoorbellPressSensor(EisenbergDeviceEntity, BinarySensorEntity):
     """On for a few seconds after a video doorbell's button is pressed.
 
     Arlo sends `buttonPressed: true` and nothing when the button is let go,
@@ -219,7 +223,7 @@ class DoorbellPressSensor(CoordinatorEntity[EisenbergCoordinator], BinarySensorE
         self._reset_task = self.hass.async_create_task(_reset())
 
 
-class ContactSensor(CoordinatorEntity[EisenbergCoordinator], BinarySensorEntity):
+class ContactSensor(EisenbergDeviceEntity, BinarySensorEntity):
     """Door/window contact of an all-in-one sensor (MS1001): on when open.
 
     No camera entity exists for this device, so this one registers it.
@@ -290,3 +294,40 @@ class BasestationConnectivity(CoordinatorEntity[EisenbergCoordinator], BinarySen
         if state is not None:
             self._attr_is_on = state == "available"
         self.async_write_ha_state()
+
+
+class CameraConnectivity(CoordinatorEntity[EisenbergCoordinator], BinarySensorEntity):
+    """Whether a camera behind a base station is itself reachable.
+
+    The base station connectivity sensor says whether the hub is; a camera
+    with a flat battery or out of the hub's range is offline behind a hub
+    that is fine. The hub reports each camera's own connectionState in its
+    devices reply, and a camera that rejects a request with error 4017
+    ("Camera currently unavailable") is offline too. Base-less devices are
+    their own gateway, so their base station connectivity sensor already
+    says this and they get no second one.
+
+    Not an EisenbergDeviceEntity: it must stay available to say "off".
+    """
+
+    _attr_has_entity_name = True
+    _attr_device_class = BinarySensorDeviceClass.CONNECTIVITY
+    _attr_name = "Connectivity"
+
+    def __init__(
+        self,
+        coordinator: EisenbergCoordinator,
+        device: DeviceInfo,
+    ) -> None:
+        super().__init__(coordinator)
+        self._device = device
+        self._attr_unique_id = f"{device.device_id}_connectivity"
+        self._attr_device_info = {
+            "identifiers": {("eisenberg", device.device_id)},
+        }
+
+    @property
+    def is_on(self) -> bool | None:
+        """Read at each state write, so it never lags the last report."""
+        state = self.coordinator.basestation_connection.get(self._device.device_id)
+        return None if state is None else state == "available"

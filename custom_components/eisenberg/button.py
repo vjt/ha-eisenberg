@@ -15,11 +15,11 @@ from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from eisenberg import DeviceInfo
 
 from .coordinator import EisenbergCoordinator
+from .entity import EisenbergDeviceEntity
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -34,7 +34,7 @@ async def async_setup_entry(
     async_add_entities(SnapshotButton(coordinator, device) for device in coordinator.cameras)
 
 
-class SnapshotButton(CoordinatorEntity[EisenbergCoordinator], ButtonEntity):
+class SnapshotButton(EisenbergDeviceEntity, ButtonEntity):
     """Trigger a manual full-frame snapshot on a camera."""
 
     _attr_has_entity_name = True

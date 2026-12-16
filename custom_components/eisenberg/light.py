@@ -10,11 +10,11 @@ from homeassistant.components.light.const import ColorMode
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from eisenberg import DeviceInfo
 
 from .coordinator import EisenbergCoordinator
+from .entity import EisenbergDeviceEntity
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -29,7 +29,7 @@ async def async_setup_entry(
     async_add_entities(SpotlightLight(coordinator, device) for device in coordinator.cameras)
 
 
-class SpotlightLight(CoordinatorEntity[EisenbergCoordinator], LightEntity):
+class SpotlightLight(EisenbergDeviceEntity, LightEntity):
     """Arlo camera integrated spotlight.
 
     Arlo intensity is 0-100; HA brightness is 0-255 — convert on the

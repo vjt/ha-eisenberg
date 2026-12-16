@@ -12,12 +12,12 @@ from homeassistant.components.event import EventDeviceClass, EventEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from eisenberg import DeviceInfo
 
 from .const import DOORBELL_EVENT_RING
 from .coordinator import EisenbergCoordinator
+from .entity import EisenbergDeviceEntity
 
 
 async def async_setup_entry(
@@ -30,7 +30,7 @@ async def async_setup_entry(
     async_add_entities(DoorbellEvent(coordinator, d) for d in coordinator.doorbells)
 
 
-class DoorbellEvent(CoordinatorEntity[EisenbergCoordinator], EventEntity):
+class DoorbellEvent(EisenbergDeviceEntity, EventEntity):
     """Fires a `ring` event each time the doorbell's button is pressed."""
 
     _attr_has_entity_name = True
