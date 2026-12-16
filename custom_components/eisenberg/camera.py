@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextvars import ContextVar
+from datetime import UTC, datetime
 from time import monotonic
 from typing import Any, ClassVar
 
@@ -21,8 +22,15 @@ from eisenberg import DeviceInfo
 
 from .const import CONF_FFMPEG_STREAM, DEFAULT_FFMPEG_STREAM
 from .coordinator import EisenbergCoordinator
+from .preview import PreviewSource
 
 SERVICE_SNAPSHOT = "snapshot"
+SERVICE_REFRESH_PREVIEW = "refresh_preview"
+
+# How long refresh_preview may take, start of the stream session included.
+# Waking a battery camera and receiving its first keyframe takes a few seconds;
+# past this the camera is not going to deliver (#50).
+PREVIEW_TIMEOUT_SECONDS = 30.0
 
 # Set while HA's own stream component is building a Stream. The ``ffmpeg:``
 # prefix is go2rtc source syntax; the PyAV worker behind HLS opens the URL
@@ -51,6 +59,9 @@ _PROBE_URL = "rtsps://probe.invalid/"
 # below: inside it, a Stream is assumed to belong to the session being opened.
 STREAM_URL_REUSE_SECONDS = 10.0
 
+ATTR_LAST_IMAGE_TIMESTAMP = "last_image_timestamp"
+ATTR_LAST_IMAGE_SOURCE = "last_image_source"
+
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -68,6 +79,11 @@ async def async_setup_entry(
         SERVICE_SNAPSHOT,
         {},
         "async_request_snapshot",
+    )
+    platform.async_register_entity_service(
+        SERVICE_REFRESH_PREVIEW,
+        {},
+        "async_refresh_preview",
     )
 
 
@@ -104,6 +120,7 @@ class EisenbergCamera(CoordinatorEntity[EisenbergCoordinator], Camera):
 
         self._device = device
         self._stream_lock = asyncio.Lock()
+        self._preview_lock = asyncio.Lock()
         self._attr_unique_id = f"{device.device_id}_camera"
         self._attr_device_info = {
             "identifiers": {("eisenberg", device.device_id)},
@@ -152,7 +169,12 @@ class EisenbergCamera(CoordinatorEntity[EisenbergCoordinator], Camera):
                 _LOGGER.debug("Stream keyframe extraction failed", exc_info=True)
                 frame = None
             if frame:
-                self.coordinator.image_bytes[self._device.device_id] = frame
+                # No state write here: the frontend fetches the image again
+                # when the state changes, which would turn every fetch into
+                # the next. The attributes follow at the next write.
+                self.coordinator.set_image(
+                    self._device.device_id, frame, PreviewSource.STREAM, datetime.now(UTC)
+                )
                 return frame
 
         cached = self.coordinator.image_bytes.get(self._device.device_id)
@@ -178,6 +200,70 @@ class EisenbergCamera(CoordinatorEntity[EisenbergCoordinator], Camera):
             )
 
         return None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Capture time and source of the preview image (#50).
+
+        Null until an image with a known time arrives: a snapshot, a motion
+        thumbnail or a stream frame, or one seeded from the media archive.
+        """
+        info = self.coordinator.image_info.get(self._device.device_id)
+        return {
+            ATTR_LAST_IMAGE_TIMESTAMP: info.captured_at.isoformat() if info else None,
+            ATTR_LAST_IMAGE_SOURCE: info.source.value if info else None,
+        }
+
+    async def async_refresh_preview(self) -> None:
+        """Refresh the preview from a frame of the live stream (#50).
+
+        Works in standby, where Arlo refuses cloud snapshots: it opens a
+        stream session, takes one frame with ffmpeg and lets the session go,
+        so the camera is awake for seconds only. During a live view it takes
+        the frame from the running stream instead of opening a second one.
+
+        Deliberately not through ``self.stream``: that object is HA's live
+        view, valid only for the session whose URL it was built on, and its
+        lifecycle (see ``_stream_session_is_over``) must not be disturbed by a
+        frame grab.
+        """
+        from homeassistant.exceptions import HomeAssistantError
+
+        device_id = self._device.device_id
+        async with self._preview_lock:
+            try:
+                async with asyncio.timeout(PREVIEW_TIMEOUT_SECONDS):
+                    frame = await self._grab_preview_frame()
+            except TimeoutError as err:
+                raise HomeAssistantError(
+                    f"No frame from {self._device.device_name} within "
+                    f"{PREVIEW_TIMEOUT_SECONDS:.0f} s"
+                ) from err
+            except HomeAssistantError:
+                raise
+            except Exception as err:
+                raise HomeAssistantError(
+                    f"Preview refresh failed for {self._device.device_name}: {type(err).__name__}"
+                ) from err
+            if not frame:
+                raise HomeAssistantError(f"No frame from {self._device.device_name}")
+            self.coordinator.set_image(device_id, frame, PreviewSource.STREAM, datetime.now(UTC))
+            self.async_write_ha_state()
+            await self.coordinator.archive_bytes(device_id, frame, "stream_thumb")
+
+    async def _grab_preview_frame(self) -> bytes | None:
+        if self.stream is not None and self._attr_is_streaming:
+            return await self.stream.async_get_image()
+        # Imported here: only this action needs ffmpeg, and its binding is
+        # not installed where the platform is imported for tests.
+        from homeassistant.components.ffmpeg import async_get_image
+
+        resp = await self.coordinator.call_with_session_retry(
+            "start_stream",
+            lambda: self.coordinator.client.start_stream(self._device.device_id),
+        )
+        url = resp.url.replace("rtsp://", "rtsps://", 1)
+        return await async_get_image(self.hass, url)
 
     async def async_request_snapshot(self) -> None:
         """Ask Arlo for a fresh full-frame snapshot.
@@ -372,7 +458,10 @@ class EisenbergCamera(CoordinatorEntity[EisenbergCoordinator], Camera):
             _LOGGER.debug("Failed to capture last stream frame", exc_info=True)
             frame = None
         if frame:
-            self.coordinator.image_bytes[self._device.device_id] = frame
+            self.coordinator.set_image(
+                self._device.device_id, frame, PreviewSource.STREAM, datetime.now(UTC)
+            )
+            self.async_write_ha_state()
             _LOGGER.debug(
                 "Cached %d bytes from stream end for %s", len(frame), self._device.device_id
             )

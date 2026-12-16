@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- **When and how the camera tile's image was taken** (#50). Each camera has
+  the attributes `last_image_timestamp` and `last_image_source`
+  (`snapshot`, `motion` or `stream`). Motion thumbnails carry Arlo's own
+  capture time; snapshots and stream frames the time they arrived. They
+  work with media archival off as well, and with it on an image restored
+  from the archive keeps its time and source.
+- **`eisenberg.refresh_preview`** (#50): refresh the tile from one frame of
+  the live stream, also in standby, where Arlo refuses snapshots. The
+  camera is awake for a few seconds; the action gives up after 30.
+
 ## 0.9.4 — 2026-12-10
 
 ### Fixed

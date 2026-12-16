@@ -13,7 +13,7 @@ import contextlib
 import functools
 import logging
 import time
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -74,6 +74,7 @@ from .const import (
     EVENT_MEDIA,
     TRUST_COOKIE_PREFIX,
 )
+from .preview import PreviewImage, PreviewSource, from_epoch, source_of_archived
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -215,6 +216,9 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # expired or while the camera is disarmed (no live snapshots
         # possible from the cloud in that state).
         self.image_bytes: dict[str, bytes] = {}
+        # When and how the image in image_bytes was obtained (#50). Set with
+        # it, through set_image, never on its own.
+        self.image_info: dict[str, PreviewImage] = {}
         # One lock per device for its media downloads, which run off the
         # event pipeline (review I5): a device's images and clips still land,
         # and its eisenberg_media events still fire, in arrival order.
@@ -350,6 +354,17 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._mark_auth_dead(op_name, err)
             raise ConfigEntryAuthFailed(str(err)) from err
 
+    def set_image(
+        self, device_id: str, data: bytes, source: PreviewSource, captured_at: datetime
+    ) -> None:
+        """Make `data` the camera's preview image, taken at `captured_at`.
+
+        The one way into image_bytes, so the image and its time and source
+        (the camera's last_image_* attributes) cannot drift apart.
+        """
+        self.image_bytes[device_id] = data
+        self.image_info[device_id] = PreviewImage(captured_at=captured_at, source=source)
+
     async def _seed_image_cache_from_disk(self) -> None:
         """Load the newest archived JPEG per device into image_bytes.
 
@@ -364,7 +379,7 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         device_ids = {d.device_id for d in self._devices}
 
-        def _scan() -> dict[str, bytes]:
+        def _scan() -> dict[str, tuple[bytes, Path]]:
             if not media_path.exists():
                 return {}
             newest: dict[str, tuple[float, Path]] = {}
@@ -379,11 +394,18 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 mtime = path.stat().st_mtime
                 if device_id not in newest or newest[device_id][0] < mtime:
                     newest[device_id] = (mtime, path)
-            return {dev: file.read_bytes() for dev, (_, file) in newest.items()}
+            return {dev: (file.read_bytes(), file) for dev, (_, file) in newest.items()}
 
         loaded = await self.hass.async_add_executor_job(_scan)
-        for device_id, data in loaded.items():
-            self.image_bytes[device_id] = data
+        for device_id, (data, path) in loaded.items():
+            ts, _, media_type = path.stem.split("_", 2)
+            source = source_of_archived(media_type)
+            if ts.isdigit() and source is not None:
+                self.set_image(device_id, data, source, from_epoch(int(ts)))
+            else:
+                # Not one of ours by name: show it, but claim no time for it.
+                self.image_bytes[device_id] = data
+                self.image_info.pop(device_id, None)
             _LOGGER.info("Seeded %d bytes from archive for %s", len(data), device_id)
 
     async def _prune_old_media(self, max_age_days: int | None = None) -> None:
@@ -452,7 +474,9 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except OSError:
             _LOGGER.debug("Failed to archive bytes for %s", device_id, exc_info=True)
 
-    async def _cache_image_bytes(self, device_id: str, url: str) -> None:
+    async def _cache_image_bytes(
+        self, device_id: str, url: str, source: PreviewSource, captured_at: datetime
+    ) -> None:
         """Download an image URL and cache the bytes for the camera entity.
 
         Run as soon as the URL arrives via MQTT — Arlo's presigned URLs
@@ -464,7 +488,7 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if resp.status != 200:
                     _LOGGER.debug("Failed to cache image for %s: HTTP %s", device_id, resp.status)
                     return
-                self.image_bytes[device_id] = await resp.read()
+                self.set_image(device_id, await resp.read(), source, captured_at)
                 _LOGGER.debug(
                     "Cached %d bytes for %s",
                     len(self.image_bytes[device_id]),
@@ -1276,14 +1300,17 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         drift apart.
         """
         self.latest_snapshots[device_id] = url
+        # Arlo's notice carries no capture time; it follows the request by a
+        # second or two, so its arrival is the closest there is.
+        arrived = datetime.now(UTC)
         self._fetch_media_in_background(
-            self._download_snapshot(device_id, url), f"snapshot_{device_id}"
+            self._download_snapshot(device_id, url, arrived), f"snapshot_{device_id}"
         )
 
-    async def _download_snapshot(self, device_id: str, url: str) -> None:
+    async def _download_snapshot(self, device_id: str, url: str, arrived: datetime) -> None:
         async with self._media_lock(device_id):
             # Cache bytes first — presigned URLs expire — and show them.
-            await self._cache_image_bytes(device_id, url)
+            await self._cache_image_bytes(device_id, url, PreviewSource.SNAPSHOT, arrived)
             self._push_to_entities()
             await self._archive_media(device_id, url, "snapshot", "jpg")
 
@@ -1408,7 +1435,13 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         thumbnail: Path | None = None
         async with self._media_lock(event.device_id):
             if event.thumbnail_url:
-                await self._cache_image_bytes(event.device_id, event.thumbnail_url)
+                await self._cache_image_bytes(
+                    event.device_id,
+                    event.thumbnail_url,
+                    PreviewSource.MOTION,
+                    # Arlo's own capture time, in milliseconds.
+                    from_epoch(event.utc_created_date / 1000),
+                )
                 self._push_to_entities()
                 thumbnail = await self._archive_media(
                     event.device_id, event.thumbnail_url, f"motion_{category}_thumb", "jpg"

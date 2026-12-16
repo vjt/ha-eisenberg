@@ -81,10 +81,14 @@ def _camera(
             raise RuntimeError("boom")
         return SimpleNamespace(url=start_url)
 
+    def set_image(device_id: str, data: bytes, *_how: object) -> None:
+        coordinator.image_bytes[device_id] = data
+
     coordinator = SimpleNamespace(
         call_with_session_retry=call_with_session_retry,
         client=SimpleNamespace(start_stream=start_stream),
         entry=SimpleNamespace(options=options or {}),
+        set_image=set_image,
     )
 
     camera = EisenbergCamera.__new__(EisenbergCamera)
@@ -96,6 +100,7 @@ def _camera(
     # which Camera.__init__ initialises to None (camera/__init__.py:451).
     camera._stream_lock = asyncio.Lock()
     camera.stream = None  # type: ignore[assignment]
+    camera.async_write_ha_state = lambda: None  # type: ignore[method-assign]
     return camera
 
 

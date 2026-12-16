@@ -99,6 +99,10 @@
     "snapshot": {
       "name": "Take snapshot",
       "description": "Request a fresh full-frame snapshot. Arrives asynchronously via MQTT and refreshes the camera tile."
+    },
+    "refresh_preview": {
+      "name": "Refresh preview",
+      "description": "Refresh the camera tile from one frame of the live stream. Works in standby, where Arlo refuses snapshots; the camera is awake for a few seconds only."
     }
   }
 }

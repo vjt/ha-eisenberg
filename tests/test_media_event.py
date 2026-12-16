@@ -92,7 +92,7 @@ def _coord(
     coord.latest_thumbnails = {}
     coord.data = {}
 
-    async def _cache(device_id: str, url: str) -> None:
+    async def _cache(device_id: str, url: str, *_when: object) -> None:
         return None
 
     coord._cache_image_bytes = _cache  # type: ignore[method-assign]
