@@ -15,12 +15,12 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_platform
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from eisenberg import DeviceInfo
 
 from .const import CONF_FFMPEG_STREAM, DEFAULT_FFMPEG_STREAM
 from .coordinator import EisenbergCoordinator
+from .entity import EisenbergDeviceEntity
 
 SERVICE_SNAPSHOT = "snapshot"
 
@@ -71,7 +71,7 @@ async def async_setup_entry(
     )
 
 
-class EisenbergCamera(CoordinatorEntity[EisenbergCoordinator], Camera):
+class EisenbergCamera(EisenbergDeviceEntity, Camera):
     """Arlo camera entity with snapshot and RTSP stream support."""
 
     _attr_has_entity_name = True

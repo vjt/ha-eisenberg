@@ -64,6 +64,7 @@ from eisenberg.mqtt import EventHandler, TopicRouter, topic_matches
 from eisenberg.redact import loggable
 
 from .const import (
+    ARLO_ERROR_CAMERA_UNAVAILABLE,
     ARLO_UNREACHABLE,
     CONF_DEVICE_ID,
     CONF_MEDIA_DIR,
@@ -225,7 +226,10 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # a press fires exactly once however many unrelated broadcasts follow,
         # and two quick presses are two events.
         self.doorbell_presses: dict[str, int] = {}
-        # gateway_id -> last connectionState ("available" / "unavailable" / ...)
+        # device_id -> last connectionState ("available" / "unavailable" / ...).
+        # A gateway's own (base station heartbeat, base-less device) and, from
+        # a base station's devices reply, each device it gateways: a camera
+        # behind a hub reports its own link here, apart from the hub's.
         self.basestation_connection: dict[str, str] = {}
         # When we last registered with the base stations (monotonic seconds).
         self._last_base_bringup: float = 0.0
@@ -248,6 +252,18 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def contact_sensors(self) -> list[DeviceInfo]:
         """All-in-one sensors (MS1001): a contact sensor and a battery each."""
         return [d for d in self._devices if d.is_sensor]
+
+    def device_is_reachable(self, device_id: str) -> bool:
+        """False once Arlo reports this device itself as unavailable.
+
+        Cameras behind a base station get their own connectionState in the
+        hub's devices reply; a camera that answers a request with error 4017
+        ("Camera currently unavailable") is offline too. Unknown counts as
+        reachable: no report is no reason to hide a device. The hub's own
+        link is a separate matter, shown by the base station connectivity
+        sensor.
+        """
+        return self.basestation_connection.get(device_id) != "unavailable"
 
     @property
     def doorbells(self) -> list[DeviceInfo]:
@@ -1248,6 +1264,10 @@ class EisenbergCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if isinstance(err, dict):
                 msg = str(err.get("message"))  # pyright: ignore[reportUnknownArgumentType,reportUnknownMemberType]
                 _LOGGER.info("Camera %s rejected request: %s", device_id, msg)
+                # "Camera currently unavailable": Arlo's own word that the
+                # camera is offline, ahead of the hub's next devices reply.
+                if err.get("code") == ARLO_ERROR_CAMERA_UNAVAILABLE:  # pyright: ignore[reportUnknownMemberType]
+                    self.basestation_connection[device_id] = "unavailable"
             self._push_to_entities()
         except Exception:
             _LOGGER.warning(
